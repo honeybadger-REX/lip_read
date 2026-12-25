@@ -1,10 +1,9 @@
 """videos -> Whisper -> MFA -> TalkNet -> lip crops -> DataFrame of tensors. Colab, T4 GPU."""
-import difflib, io, json, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
+import difflib, io, json, os, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
 from pathlib import Path
 import numpy as np
 
-home = Path.home() / ".lip_read"     # downloaded tools and models
-home.mkdir(exist_ok=True)
+home = Path(os.environ.get("LIP_READ_HOME", Path.home() / ".lip_read"))
 tools = home / "mfa_tools"
 mamba = tools / "bin/micromamba"
 repo = home / "TalkNet-ASD"
@@ -107,6 +106,7 @@ def mfa_step(folders, corpus_folder):
 
 
 def setup_talknet():
+    home.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "scenedetect<0.7",
                     "python_speech_features", "gdown"], check=True)
     if not repo.exists():
@@ -319,8 +319,24 @@ def main():
     parser.add_argument("output", help="folder to store the results")
     parser.add_argument("--frames", type=int, default=29, help="frames per word")
     parser.add_argument("--batch", type=int, default=10, help="videos per batch")
+    parser.add_argument("--preprocess", action="store_true", help="use timestamp-based splitting")
+    parser.add_argument("--parts", type=int, default=4, help="requested parts per video")
+    parser.add_argument("--workers", type=int, default=4, help="parallel part workers")
+    parser.add_argument("--log-every", type=int, default=3, help="save CSV after this many videos")
+    parser.add_argument("--no-combine", action="store_true", help="skip the combined dataset file")
     args = parser.parse_args()
-    LipPipeline(args.input, args.output, args.frames, args.batch).run()
+    if min(args.frames, args.batch, args.parts, args.workers, args.log_every) < 1:
+        parser.error("frames, batch, parts, workers and log-every must be positive")
+    pipeline = LipPipeline(args.input, args.output, args.frames, args.batch)
+    if args.preprocess:
+        from lip_preprocess import run_preprocessed
+        failures = run_preprocessed(sys.modules[__name__], pipeline, parts=args.parts,
+                                    workers=args.workers, log_every=args.log_every,
+                                    combine=not args.no_combine)
+        if failures:
+            raise SystemExit(1)
+    else:
+        pipeline.run()
 
 
 if __name__ == "__main__":

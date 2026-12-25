@@ -11,7 +11,7 @@ flowchart LR
     E --> F[💾 DataFrame<br/>of tensors]
 ```
 
-## Version 2 plan — divide and conquer
+## Version 2 workflow — divide and conquer
 
 Use the word timestamps in the alignment JSON to divide a long video into smaller chunks, process the chunks, and merge the results in time order.
 
@@ -19,7 +19,34 @@ Use the word timestamps in the alignment JSON to divide a long video into smalle
 2. **Process** — Extract the frames for each chunk and match them to the word intervals. Crop the mouth in each frame, then stack the frames for each word in chronological order into a tensor of shape `[T, 96, 96]`.
 3. **Merge** — Combine the word records from the chunks using their original word order and timestamps. If chunks overlap, use stable word IDs to remove duplicates. Apply the configured padding or trimming when writing the final tensors.
 
-This is the planned version 2 workflow. The current version may still process a whole video at a time.
+This workflow is available through the optional `--preprocess` mode. Without it, the original whole-video workflow remains available. The new mode is experimental and still needs an end-to-end GPU run.
+
+### Run preprocessing in Google Colab
+
+Mount Drive and keep the input videos in `MyDrive/lip_videos`. Run the following after installing the repository requirements and switching to a GPU runtime.
+
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+!python lip_read/lip_pipeline.py /content/drive/MyDrive/lip_videos /content/drive/MyDrive/lip_dataset --preprocess --parts 4 --workers 4 --log-every 3
+```
+
+`--parts` selects the requested number of chunks per video, such as 2, 3, 4 or 5. The default is 4. The splitter uses the earliest start and latest end from the available Whisper and MFA timestamps to protect words. If words overlap or there are too few safe boundaries, it uses fewer chunks.
+
+`--workers` sets the number of part-processing threads. Each part gets its own pipeline object. TalkNet GPU work is serialized to reduce GPU memory pressure, while other part work can overlap. Increase workers cautiously on a limited runtime.
+
+`--log-every` saves `progress.csv` after that many videos finish or fail. The default is 3, and remaining log entries are saved on normal exit. Each completed video and part is saved as it finishes, so a restart can reuse saved results even if the latest log entries were interrupted.
+
+The output path is used directly. With the Drive path above, results and checkpoints are stored under `MyDrive/lip_dataset/preprocessed/`. A per-video `data_29f.pkl` includes the original video name, source path, word ID, original timestamps, part number and boundaries, and mouth frames. `dataset_29f.pkl` combines the completed videos from the current input folder. Use `--no-combine` to skip the potentially memory-intensive combined file. The `.work` directory contains reusable intermediate files and can be large.
+
+Saved Drive files remain available if the laptop or Colab session stops. Processing itself stops if the runtime shuts down. Rerun with the same input paths and settings to resume.
+
+To keep downloaded tools and models across Colab sessions too, optionally set `LIP_READ_HOME` to a Drive folder before starting the script. Loading models from Drive can be slower than loading them locally.
+
+```python
+import os
+os.environ['LIP_READ_HOME'] = '/content/drive/MyDrive/lip_read_models'
+```
 
 ## Example video
 
