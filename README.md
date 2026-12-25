@@ -2,6 +2,120 @@
 
 Turns talking videos into a lip reading dataset: word, times and lip frames.
 
+**Version 2.2** · [Quick start](#version-22-quick-start)
+
+## Version 2.2 quick start
+
+Open [Google Colab](https://colab.research.google.com/), create a notebook and select **Runtime → Change runtime type → GPU**. Run each cell in order.
+
+### 1. Mount your Google Drive
+
+```python
+from google.colab import drive
+drive.mount('/content/drive')
+```
+
+### 2. Install the project
+
+```python
+%cd /content
+!apt-get -qq update
+!apt-get -qq install -y ffmpeg wget git bzip2
+!git clone https://github.com/honeybadger-REX/lip_read.git
+!pip install -q -r /content/lip_read/requirements.txt
+```
+
+If the repository is already cloned, run `!git -C /content/lip_read pull --ff-only` to update it. Check the version and GPU with the following cell.
+
+```python
+!python /content/lip_read/lip_pipeline.py --version
+!nvidia-smi
+```
+
+### 3. Prepare videos
+
+Put your videos in `MyDrive/lip_videos`. Copy them to the Colab runtime for processing while preserving their timestamps.
+
+```python
+import shutil
+from pathlib import Path
+
+source = Path('/content/drive/MyDrive/lip_videos')
+assert source.is_dir(), f'Folder not found: {source}'
+shutil.copytree(source, '/content/lip_videos', dirs_exist_ok=True)
+```
+
+If your videos are inside shared ZIPs, use the [shared ZIP instructions](#using-shared-zips) instead of the copy cell.
+
+### 4. Extract the dataset
+
+```python
+!python /content/lip_read/lip_pipeline.py \
+  /content/lip_videos \
+  /content/drive/MyDrive/lip_dataset_chunked \
+  --preprocess \
+  --transcribe-chunk-seconds 60 \
+  --transcribe-overlap 2 \
+  --parts 4 \
+  --workers 4 \
+  --log-every 3 \
+  --no-combine
+```
+
+Results appear in `MyDrive/lip_dataset_chunked/preprocessed/` as one ZIP per video and a `progress.csv` file. Start with a short video to check the output. The first run downloads models and the GPU workflow is still experimental.
+
+### What the command means
+
+| Line or option | Meaning |
+|---|---|
+| `!python /content/lip_read/lip_pipeline.py` | Starts the program in Colab. |
+| `/content/lip_videos` | Folder containing input videos. |
+| `/content/drive/MyDrive/lip_dataset_chunked` | Output folder in your Drive. |
+| `--preprocess` | Enables the split, process, merge and ZIP workflow. |
+| `--transcribe-chunk-seconds 60` | Uses 60-second core windows before Whisper. |
+| `--transcribe-overlap 2` | Adds up to two seconds of context on either side of each window. |
+| `--parts 4` | Requests up to four timestamp-based parts after alignment. |
+| `--workers 4` | Uses up to four part workers. TalkNet GPU work runs one at a time. |
+| `--log-every 3` | Saves the CSV log after three completed or failed videos. |
+| `--no-combine` | Skips the large combined ZIP. Per-video ZIPs are still saved. |
+| `\` | Continues the command onto the next line. |
+
+### Using shared ZIPs
+
+Add a shortcut to the shared folder in **My Drive** and name it `lip_video_for_data`. You need permission to read the original folder. After mounting Drive, run this cell in place of the copy cell in step 3.
+
+```python
+from pathlib import Path, PurePosixPath
+from datetime import datetime, timezone
+import os, shutil, zipfile
+
+source = Path('/content/drive/MyDrive/lip_video_for_data')
+target = Path('/content/lip_videos')
+target.mkdir(parents=True, exist_ok=True)
+archives = sorted(source.glob('*.zip'))
+assert archives, f'No ZIPs found in {source}'
+extensions = {'.mp4', '.mkv', '.mov', '.webm'}
+for a, archive in enumerate(archives):
+    with zipfile.ZipFile(archive) as z:
+        for n, item in enumerate(sorted(z.infolist(), key=lambda x: x.filename)):
+            name = PurePosixPath(item.filename.replace('\\', '/')).name
+            if item.is_dir() or Path(name).suffix.lower() not in extensions:
+                continue
+            dest = target / f'zip{a:03d}_{n:06d}_{name}'
+            if not dest.exists() or dest.stat().st_size != item.file_size:
+                tmp = dest.with_name(dest.name + '.part')
+                with z.open(item) as src, tmp.open('wb') as out:
+                    shutil.copyfileobj(src, out)
+                os.replace(tmp, dest)
+            stamp = datetime(*item.date_time, tzinfo=timezone.utc).timestamp()
+            os.utime(dest, (stamp, stamp))
+print('Videos ready:', sum(p.suffix.lower() in extensions for p in target.iterdir()))
+```
+
+The cell extracts videos inside the top-level ZIPs, including videos in their subfolders. It does not unpack ZIPs nested inside other ZIPs. Check for duplicate video content across archives before processing the full dataset.
+
+After a Colab reset, mount Drive and prepare the videos again using the same paths and settings. Saved ZIPs and checkpoints can be reused. Drive access and runtime availability are required.
+
 ```mermaid
 flowchart LR
     A[🎬 Videos] --> B[🟦 Whisper<br/>words + times]
@@ -104,7 +218,7 @@ cp examples/download.mp4 videos/
 
 You need an **NVIDIA GPU** and Linux (Colab, Ubuntu, or WSL on Windows).
 
-## Google Colab
+## Original whole-video workflow in Google Colab
 
 Set **Runtime → Change runtime type → T4 GPU**, then run:
 
@@ -119,7 +233,7 @@ drive.mount('/content/drive')
 !python lip_read/lip_pipeline.py /content/test_folder /content/drive/MyDrive/lip_dataset
 ```
 
-## VS Code
+## Original whole-video workflow in VS Code
 
 On Windows, install [WSL](https://learn.microsoft.com/windows/wsl/install) and the VS Code **WSL** extension, and open VS Code inside WSL. In the terminal:
 
@@ -135,14 +249,14 @@ python lip_pipeline.py videos output
 
 Put your videos in the `videos` folder first.
 
-## Options
+## Additional options
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--frames` | 29 | Frames per word. Short words are padded, long ones trimmed |
 | `--batch` | 10 | Videos processed together |
 
-## Output
+## Original whole-video output
 
 One folder per video. `data_29f.pkl` holds the DataFrame:
 
@@ -161,6 +275,6 @@ Only open `.pkl` files you made yourself or trust.
 
 ## Notes
 
-- Video file names must be unique.
+- The original whole-video workflow requires unique video file names. Preprocessing supports matching names in different folders.
 - The first run downloads several models and takes a while.
 - Running again skips finished videos.

@@ -3,6 +3,8 @@ import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile,
 from pathlib import Path
 import numpy as np
 
+__version__ = "2.2"
+
 home = Path(os.environ.get("LIP_READ_HOME", Path.home() / ".lip_read"))
 tools = home / "mfa_tools"
 mamba = tools / "bin/micromamba"
@@ -345,6 +347,7 @@ class LipPipeline:
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Make a lip reading dataset from videos.")
+    parser.add_argument("--version", action="version", version=f"lip_read {__version__}")
     parser.add_argument("input", help="folder with videos")
     parser.add_argument("output", help="folder to store the results")
     parser.add_argument("--frames", type=int, default=29, help="frames per word")
