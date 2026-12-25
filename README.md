@@ -11,6 +11,15 @@ flowchart LR
     E --> F[💾 DataFrame<br/>of tensors]
 ```
 
+## Example video
+
+[Watch the example video](examples/download.mp4). To use it as input, copy it into the videos folder from the repository root.
+
+```bash
+mkdir -p videos
+cp examples/download.mp4 videos/
+```
+
 You need an **NVIDIA GPU** and Linux (Colab, Ubuntu, or WSL on Windows).
 
 ## Google Colab
