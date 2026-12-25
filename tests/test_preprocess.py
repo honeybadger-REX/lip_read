@@ -158,7 +158,7 @@ class SplitTests(unittest.TestCase):
             video.write_bytes(b'video')
             api = SimpleNamespace(run=Mock(), setup_talknet=Mock(), kill=Mock(), ensure_drive_mounted=Mock(),
                                   model_path=video, MODEL_URL='unused')
-            pipeline = SimpleNamespace(input=base, output=base / 'out', frames=29, find_videos=lambda: [video])
+            pipeline = SimpleNamespace(input=base, output=base / 'out', frames=29, find_videos=lambda **kw: [video])
 
             def fake_process(api, source, root, destination, *args):
                 root.mkdir(parents=True)
@@ -190,6 +190,88 @@ class SplitTests(unittest.TestCase):
                 lip_pipeline.ensure_drive_mounted('/content/videos', '/content/drive/MyDrive/output')
         with patch.object(lip_pipeline, '_drive_is_mounted', return_value=True):
             lip_pipeline.ensure_drive_mounted('/content/drive/MyDrive/videos', '/content/output')
+
+    def test_duplicate_names_get_distinct_stable_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            videos = [root / 'a' / 'clip.mp4', root / 'b' / 'clip.mp4', root / 'unique.mov']
+            keys = prep.video_keys(videos, root)
+            self.assertEqual(len(set(keys.values())), 3)
+            self.assertEqual(keys[videos[2]], 'unique')
+            self.assertEqual(keys, prep.video_keys(list(reversed(videos)), root))
+
+    def test_overlapping_transcription_windows(self):
+        from lip_chunks import make_windows, merge_words
+        windows = make_windows(120, 60, 2)
+        self.assertEqual(windows[0], dict(start=0, end=62, core_start=0, core_end=60))
+        self.assertEqual(windows[1], dict(start=58, end=120, core_start=60, core_end=120))
+        words = merge_words([
+            (windows[0], [dict(word='hello', start=59.5, end=60.1, conf=.9)]),
+            (windows[1], [dict(word='hello', start=1.6, end=2.2, conf=.8),
+                          dict(word='world', start=3, end=3.5, conf=.9)])])
+        self.assertEqual([w['word'] for w in words], ['hello', 'world'])
+        self.assertEqual(words[1]['start'], 61)
+        jittered = merge_words([
+            (windows[0], [dict(word='hello', start=59.5, end=60.3, conf=.9)]),
+            (windows[1], [dict(word='hello', start=1.8, end=2.4, conf=.8)])])
+        self.assertEqual(len(jittered), 1)
+        with self.assertRaises(ValueError):
+            make_windows(120, 60, 30)
+
+    def test_transcription_checkpoints_resume(self):
+        import wave
+        from lip_chunks import transcribe_windows
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / 'video.mp4'
+            video.touch()
+            source = root / 'source' / 'video'
+            source.mkdir(parents=True)
+            with wave.open(str(source / 'video.wav'), 'wb') as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b'\0' * (5 * 16000 * 2))
+            model = Mock()
+            model.transcribe.return_value = {'segments': [{'words': [
+                dict(word='hello', start=.5, end=.8, probability=.9)]}]}
+            whisper = SimpleNamespace(load_model=Mock(return_value=model))
+            api = SimpleNamespace(kill=Mock())
+            with patch.dict('sys.modules', {'whisper': whisper}), patch('lip_chunks.importlib.util.find_spec', return_value=object()):
+                transcribe_windows(api, video, root / 'source', root / 'chunks', 2, .25)
+                self.assertEqual(model.transcribe.call_count, 3)
+                transcribe_windows(api, video, root / 'source', root / 'chunks', 2, .25)
+                self.assertEqual(model.transcribe.call_count, 3)
+            words = json.loads((source / 'align.json').read_text())['words']
+            self.assertEqual(len(words), 3)
+
+    def test_chunked_transcription_feeds_frame_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = root / 'video.mp4'
+            video.touch()
+            api = SimpleNamespace(whisper_step=Mock(), mfa_step=Mock())
+
+            def transcribe(api, video, source_root, chunk_root, seconds, overlap):
+                self.assertEqual((seconds, overlap), (4, 1))
+                source = source_root / video.stem
+                source.mkdir(parents=True)
+                (source / 'align.json').write_text(json.dumps({'words': sample_words()}))
+
+            def process(api, video, state, index, part, words, frames, lock):
+                path = state / f'{index}.pkl'
+                pd.DataFrame({'word_id': list(range(part[2], part[3]))}).to_pickle(path)
+                return path
+
+            with patch('lip_chunks.transcribe_windows', side_effect=transcribe), \
+                 patch.object(prep, 'video_duration', return_value=8), \
+                 patch.object(prep, 'process_part', side_effect=process):
+                count, parts = prep.preprocess_video(api, video, root / 'work', root / 'data.pkl',
+                                                    2, 2, 29, threading.Lock(), 4, 1)
+            self.assertEqual((count, parts), (8, 2))
+            api.whisper_step.assert_not_called()
+            api.mfa_step.assert_called_once()
+            self.assertIn('transcription', json.loads((root / 'work' / 'manifest.json').read_text()))
 
 
 if __name__ == '__main__':

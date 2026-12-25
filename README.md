@@ -37,6 +37,16 @@ Use the word timestamps in the alignment JSON to divide a long video into smalle
 
 This workflow is available through the optional `--preprocess` mode. Without it, the original whole-video workflow remains available. The new mode is experimental and still needs an end-to-end GPU run.
 
+### Optional overlapping transcription windows
+
+Set `--transcribe-chunk-seconds 60 --transcribe-overlap 2` to divide the source timeline into fixed 60-second windows before Whisper. Each window includes up to two seconds of context on each side. Whisper uses one loaded model across the windows and saves a checkpoint after each window.
+
+The pipeline maps word times back to the original video, removes overlap duplicates, and runs MFA on the merged transcript. It then uses the aligned timestamps to plan the `--parts` video chunks for TalkNet and mouth-frame extraction. The original video remains the frame source, so it does not need to be re-encoded and joined between transcription windows.
+
+Use `--transcribe-chunk-seconds 0` or omit it for the original whole-video transcription. Windowing can change recognition near boundaries and may or may not be faster. Compare both modes on a short video first. Use a different output folder when changing transcription settings.
+
+Preprocessing assigns distinct IDs to files with duplicate names in different folders. The IDs appear in output ZIP names and the `video_id` column. Identical video content is not automatically deduplicated.
+
 ### Run preprocessing in Google Colab
 
 Mount Drive and keep the input videos in `MyDrive/lip_videos`. Run the following after installing the repository requirements and switching to a GPU runtime.
@@ -44,7 +54,7 @@ Mount Drive and keep the input videos in `MyDrive/lip_videos`. Run the following
 ```python
 from google.colab import drive
 drive.mount('/content/drive')
-!python lip_read/lip_pipeline.py /content/drive/MyDrive/lip_videos /content/drive/MyDrive/lip_dataset --preprocess --parts 4 --workers 4 --log-every 3
+!python lip_read/lip_pipeline.py /content/drive/MyDrive/lip_videos /content/drive/MyDrive/lip_dataset_chunked --preprocess --transcribe-chunk-seconds 60 --transcribe-overlap 2 --parts 4 --workers 4 --log-every 3
 ```
 
 `--parts` selects the requested number of chunks per video, such as 2, 3, 4 or 5. The default is 4. The splitter uses the earliest start and latest end from the available Whisper and MFA timestamps to protect words. If words overlap or there are too few safe boundaries, it uses fewer chunks.
@@ -53,7 +63,7 @@ drive.mount('/content/drive')
 
 `--log-every` saves `progress.csv` after that many videos finish or fail. The default is 3, and remaining log entries are saved on normal exit. Completed parts are staged for resuming if processing stops before the ZIP is ready.
 
-The output path is used directly. With the Drive path above, results and checkpoints are stored under `MyDrive/lip_dataset/preprocessed/`. Each video produces one ZIP in that folder. The ZIP contains `data_29f.pkl`, a summary and the generated intermediate files under `work/`. The DataFrame includes the original video name, source path, word ID, original timestamps, part number and boundaries, and mouth frames.
+The output path is used directly. With the Drive path above, results and checkpoints are stored under `MyDrive/lip_dataset_chunked/preprocessed/`. Each video produces one ZIP in that folder. The ZIP contains `data_29f.pkl`, a summary and the generated intermediate files under `work/`. The DataFrame includes the original video name, source path, video ID, word ID, original timestamps, part number and boundaries, and mouth frames.
 
 The pipeline verifies each ZIP before removing its staging directory. Use `--keep-work` to retain staging files for debugging. Unfinished videos can resume from `.work`. Existing older output folders are left untouched.
 

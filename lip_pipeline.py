@@ -259,10 +259,12 @@ class LipPipeline:
         self.frames = frames_per_word
         self.batch_size = batch_size
 
-    def find_videos(self):
+    def find_videos(self, allow_duplicate_stems=False):
+        if not self.input.is_dir():
+            raise FileNotFoundError(f"Input folder not found: {self.input}")
         videos = sorted(p for p in self.input.rglob("*")
-                        if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"})
-        if len({v.stem for v in videos}) != len(videos):
+                        if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"})
+        if not allow_duplicate_stems and len({v.stem for v in videos}) != len(videos):
             raise ValueError("Two videos have the same name. Rename one.")
         return videos
 
@@ -353,15 +355,27 @@ def main():
     parser.add_argument("--log-every", type=int, default=3, help="save CSV after this many videos")
     parser.add_argument("--no-combine", action="store_true", help="skip the combined dataset file")
     parser.add_argument("--keep-work", action="store_true", help="keep staging files after ZIP verification")
+    parser.add_argument("--transcribe-chunk-seconds", type=int, default=0,
+                        help="split audio into fixed windows before Whisper; 0 keeps whole-video transcription")
+    parser.add_argument("--transcribe-overlap", type=float, default=2,
+                        help="seconds of context on each side of a transcription window")
     args = parser.parse_args()
     if min(args.frames, args.batch, args.parts, args.workers, args.log_every) < 1:
         parser.error("frames, batch, parts, workers and log-every must be positive")
+    if args.transcribe_chunk_seconds < 0 or args.transcribe_overlap < 0:
+        parser.error("transcription chunk seconds and overlap cannot be negative")
+    if args.transcribe_chunk_seconds and args.transcribe_overlap * 2 >= args.transcribe_chunk_seconds:
+        parser.error("transcription overlap must be less than half the chunk length")
+    if args.transcribe_chunk_seconds and not args.preprocess:
+        parser.error("transcription chunks require --preprocess")
     pipeline = LipPipeline(args.input, args.output, args.frames, args.batch)
     if args.preprocess:
         from lip_preprocess import run_preprocessed
         failures = run_preprocessed(sys.modules[__name__], pipeline, parts=args.parts,
                                     workers=args.workers, log_every=args.log_every,
-                                    combine=not args.no_combine, keep_work=args.keep_work)
+                                    combine=not args.no_combine, keep_work=args.keep_work,
+                                    transcribe_chunk_seconds=args.transcribe_chunk_seconds,
+                                    transcribe_overlap=args.transcribe_overlap)
         if failures:
             raise SystemExit(1)
     else:
