@@ -156,9 +156,9 @@ class SplitTests(unittest.TestCase):
             base = Path(tmp)
             video = base / 'video.mp4'
             video.write_bytes(b'video')
-            api = SimpleNamespace(run=Mock(), setup_talknet=Mock(), kill=Mock(),
+            api = SimpleNamespace(run=Mock(), setup_talknet=Mock(), kill=Mock(), ensure_drive_mounted=Mock(),
                                   model_path=video, MODEL_URL='unused')
-            pipeline = SimpleNamespace(output=base / 'out', frames=29, find_videos=lambda: [video])
+            pipeline = SimpleNamespace(input=base, output=base / 'out', frames=29, find_videos=lambda: [video])
 
             def fake_process(api, source, root, destination, *args):
                 root.mkdir(parents=True)
@@ -181,6 +181,15 @@ class SplitTests(unittest.TestCase):
         with patch.dict('sys.modules', {'torch': SimpleNamespace(cuda=cuda)}):
             lip_pipeline.kill()
         cuda.empty_cache.assert_called_once()
+
+    def test_drive_check_requires_notebook_mount(self):
+        import lip_pipeline
+        with patch.object(lip_pipeline, '_drive_is_mounted', return_value=False):
+            lip_pipeline.ensure_drive_mounted('/content/videos', '/content/output')
+            with self.assertRaisesRegex(RuntimeError, 'Colab notebook cell'):
+                lip_pipeline.ensure_drive_mounted('/content/videos', '/content/drive/MyDrive/output')
+        with patch.object(lip_pipeline, '_drive_is_mounted', return_value=True):
+            lip_pipeline.ensure_drive_mounted('/content/drive/MyDrive/videos', '/content/output')
 
 
 if __name__ == '__main__':

@@ -74,6 +74,8 @@ with zipfile.ZipFile('preprocessed/video_name.zip') as archive:
 
 Saved Drive files remain available if the laptop or Colab session stops. Processing itself stops if the runtime shuts down. Rerun with the same input paths and settings to resume.
 
+Mount Google Drive in a Colab notebook cell with `from google.colab import drive` and `drive.mount('/content/drive')` before launching the script. The script checks the mount and cannot mount Drive from a separate Python process.
+
 To keep downloaded tools and models across Colab sessions too, optionally set `LIP_READ_HOME` to a Drive folder before starting the script. Loading models from Drive can be slower than loading them locally.
 
 ```python

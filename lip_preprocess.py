@@ -308,9 +308,7 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
     if min(parts, workers, log_every) < 1:
         raise ValueError('Parts, workers and log interval must be positive')
     output = pipeline.output / 'preprocessed'
-    if str(output).startswith('/content/drive'):
-        from google.colab import drive
-        drive.mount('/content/drive')
+    api.ensure_drive_mounted(pipeline.input, pipeline.output)
     output.mkdir(parents=True, exist_ok=True)
     videos = pipeline.find_videos()
     if any(v.stem in ('', '.', '..') for v in videos):

@@ -17,6 +17,21 @@ def run(*cmd):
     subprocess.run([str(c) for c in cmd], check=True)
 
 
+def _drive_is_mounted():
+    return (Path('/content/drive') / 'MyDrive').is_dir()
+
+
+def ensure_drive_mounted(*paths):
+    """Check Colab's mount without invoking notebook-only APIs in a subprocess."""
+    drive_root = Path('/content/drive')
+    uses_drive = any(p == drive_root or drive_root in p.parents for p in map(Path, paths))
+    if uses_drive and not _drive_is_mounted():
+        raise RuntimeError(
+            "Google Drive is not mounted. In a Colab notebook cell run:\n"
+            "from google.colab import drive\ndrive.mount('/content/drive')"
+        )
+
+
 def kill():
     """Release unused memory owned by this Python process's CUDA allocator."""
     gc.collect()
@@ -296,9 +311,7 @@ class LipPipeline:
         print(f"{folder.name}: {len(table)} words saved")
 
     def run(self):
-        if str(self.output).startswith("/content/drive"):
-            from google.colab import drive
-            drive.mount("/content/drive")
+        ensure_drive_mounted(self.input, self.output)
         self.output.mkdir(parents=True, exist_ok=True)
         videos = [v for v in self.find_videos()
                   if not (self.output / v.stem / f"data_{self.frames}f.pkl").exists()]
