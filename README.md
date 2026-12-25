@@ -11,6 +11,22 @@ flowchart LR
     E --> F[💾 DataFrame<br/>of tensors]
 ```
 
+## Models and sources
+
+The current pipeline uses the following tools and model files.
+
+| Model or tool | Role in `lip_read` | Sources |
+|---|---|---|
+| OpenAI Whisper `large-v3` | Transcribes English speech and provides initial word timestamps. | [Source code](https://github.com/openai/whisper) · [Model card](https://huggingface.co/openai/whisper-large-v3) |
+| Montreal Forced Aligner (MFA) | Aligns the transcript to the audio to refine word boundaries. | [Documentation](https://montreal-forced-aligner.readthedocs.io/en/latest/) · [US English acoustic model](https://mfa-models.readthedocs.io/en/latest/acoustic/English/English%20%28US%29%20ARPA%20acoustic%20model%20v2_0_0a.html) · [US English dictionary](https://mfa-models.readthedocs.io/en/latest/dictionary/English/English%20%28US%29%20ARPA%20dictionary%20v2_0_0.html) |
+| TalkNet-ASD, pretrained TalkSet | Scores which face is speaking. | [Source and pretrained model instructions](https://github.com/TaoRuijie/TalkNet-ASD#an-asd-demo-with-pretrained-talknet-model) · [TalkNet paper](https://arxiv.org/abs/2107.06592) |
+| S³FD | Detects faces inside the TalkNet workflow. | [Original project](https://github.com/sfzhang15/SFD) · [TalkNet detector implementation](https://github.com/TaoRuijie/TalkNet-ASD/tree/main/model/faceDetector/s3fd) |
+| MediaPipe Face Landmarker | Finds facial landmarks used to crop the mouth. | [Python guide](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker/python) · [Model file](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task) |
+
+### Alternative under consideration
+
+[WhisperX](https://github.com/m-bain/whisperX) combines Whisper-based transcription with a separate alignment model. It could replace the Whisper + MFA stages after integration and evaluation. The current `lip_read` code does not use WhisperX.
+
 ## Version 2 workflow — divide and conquer
 
 Use the word timestamps in the alignment JSON to divide a long video into smaller chunks, process the chunks, and merge the results in time order.
