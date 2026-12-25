@@ -1,0 +1,14 @@
+torch
+torchvision
+torchaudio
+openai-whisper
+mediapipe
+scenedetect<0.7
+python_speech_features
+gdown
+opencv-python
+numpy
+scipy
+pandas
+scikit-learn
+tqdm
