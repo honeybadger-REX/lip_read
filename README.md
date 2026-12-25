@@ -35,9 +35,26 @@ drive.mount('/content/drive')
 
 `--workers` sets the number of part-processing threads. Each part gets its own pipeline object. TalkNet GPU work is serialized to reduce GPU memory pressure, while other part work can overlap. Increase workers cautiously on a limited runtime.
 
-`--log-every` saves `progress.csv` after that many videos finish or fail. The default is 3, and remaining log entries are saved on normal exit. Each completed video and part is saved as it finishes, so a restart can reuse saved results even if the latest log entries were interrupted.
+`--log-every` saves `progress.csv` after that many videos finish or fail. The default is 3, and remaining log entries are saved on normal exit. Completed parts are staged for resuming if processing stops before the ZIP is ready.
 
-The output path is used directly. With the Drive path above, results and checkpoints are stored under `MyDrive/lip_dataset/preprocessed/`. A per-video `data_29f.pkl` includes the original video name, source path, word ID, original timestamps, part number and boundaries, and mouth frames. `dataset_29f.pkl` combines the completed videos from the current input folder. Use `--no-combine` to skip the potentially memory-intensive combined file. The `.work` directory contains reusable intermediate files and can be large.
+The output path is used directly. With the Drive path above, results and checkpoints are stored under `MyDrive/lip_dataset/preprocessed/`. Each video produces one ZIP in that folder. The ZIP contains `data_29f.pkl`, a summary and the generated intermediate files under `work/`. The DataFrame includes the original video name, source path, word ID, original timestamps, part number and boundaries, and mouth frames.
+
+The pipeline verifies each ZIP before removing its staging directory. Use `--keep-work` to retain staging files for debugging. Unfinished videos can resume from `.work`. Existing older output folders are left untouched.
+
+`_combined_dataset_29f.zip` contains the merged `dataset_29f.pkl` for completed videos in the current input folder. Use `--no-combine` to skip this potentially memory-intensive step. The CSV progress log stays beside the ZIPs.
+
+After each video, `kill()` runs garbage collection and releases unused PyTorch CUDA cache in the current process. Live tensors still referenced by Python and memory owned by other processes remain allocated.
+
+To load a video without extracting its ZIP, use the following in Python with a trusted archive.
+
+```python
+import zipfile
+import pandas as pd
+
+with zipfile.ZipFile('preprocessed/video_name.zip') as archive:
+    with archive.open('data_29f.pkl') as data:
+        df = pd.read_pickle(data)
+```
 
 Saved Drive files remain available if the laptop or Colab session stops. Processing itself stops if the runtime shuts down. Rerun with the same input paths and settings to resume.
 

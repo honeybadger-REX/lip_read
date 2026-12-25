@@ -4,9 +4,11 @@ import csv
 import json
 import math
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +28,93 @@ def save_dataframe(path, table):
     temporary = path.with_name(path.name + '.tmp')
     table.to_pickle(temporary)
     os.replace(temporary, path)
+
+
+def source_fingerprint(video, parts, frames):
+    video = Path(video).resolve()
+    stat = video.stat()
+    return dict(source=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
+                parts=parts, frames=frames, format_version=1)
+
+
+def work_snapshot(root):
+    """List staged files, refusing links before archiving or deleting anything."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError('Invalid staging directory')
+    files = {}
+    for path in root.rglob('*'):
+        if path.is_symlink():
+            raise ValueError(f'Cannot archive staging links: {path}')
+        if path.is_file():
+            stat = path.stat()
+            files[path.relative_to(root).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    return files
+
+
+def write_zip(destination, entries, metadata=None):
+    """Write and verify a ZIP before replacing the destination."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=destination.name + '.', suffix='.tmp', dir=destination.parent)
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(name, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+            for arcname, path in entries:
+                archive.write(path, arcname)
+            if metadata is not None:
+                archive.writestr('summary.json', json.dumps(metadata, indent=2))
+        with zipfile.ZipFile(name) as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                raise ValueError(f'ZIP verification failed: {bad}')
+        os.replace(name, destination)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def archive_video(root, data_path, destination, fingerprint, words, parts, keep_work=False):
+    root, data_path, destination = Path(root), Path(data_path), Path(destination)
+    snapshot = work_snapshot(root)
+    data_name = f"data_{fingerprint['frames']}f.pkl"
+    entries = [(data_name, data_path)]
+    for relative in sorted(snapshot):
+        path = root / relative
+        if path.resolve() != data_path.resolve():
+            entries.append(('work/' + relative, path))
+    summary = dict(fingerprint=fingerprint, words=words, parts=parts, data_file=data_name)
+    write_zip(destination, entries, summary)
+    # Only remove our staging directory if it is unchanged since it was archived.
+    if not keep_work and root.resolve().parent == (destination.parent / '.work').resolve():
+        if work_snapshot(root) == snapshot:
+            try:
+                shutil.rmtree(root)
+                try:
+                    root.parent.rmdir()
+                except OSError:
+                    pass  # Other videos may still have resumable work.
+            except OSError as exc:
+                print('ZIP is saved; could not remove all staging files:', exc)
+        else:
+            print('Staging changed during archiving; keeping:', root)
+    return summary
+
+
+def read_archive_summary(path, fingerprint):
+    with zipfile.ZipFile(path) as archive:
+        summary = json.loads(archive.read('summary.json'))
+        if summary['fingerprint'] != fingerprint:
+            raise ValueError('Input or settings changed. Choose a different output folder.')
+        archive.getinfo(summary['data_file'])
+        return summary
+
+
+def read_archived_table(path):
+    import pandas as pd
+    with zipfile.ZipFile(path) as archive:
+        summary = json.loads(archive.read('summary.json'))
+        return pd.read_pickle(archive.open(summary['data_file']))
 
 
 def plan_parts(words, duration, count):
@@ -170,14 +259,14 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock)
 
     video, root, output = Path(video).resolve(), Path(root), Path(output)
     root.mkdir(parents=True, exist_ok=True)
-    stat = video.stat()
-    fingerprint = dict(source=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                       parts=parts, frames=frames, format_version=1)
+    fingerprint = source_fingerprint(video, parts, frames)
     manifest = root / 'manifest.json'
     if manifest.exists():
         if json.loads(manifest.read_text(encoding='utf-8')) != fingerprint:
             raise ValueError('Input or settings changed. Choose a different output folder.')
     else:
+        if any(root.iterdir()):
+            raise ValueError('Unrecognized staging directory. Choose a different output folder.')
         atomic_json(manifest, fingerprint)
     if output.exists():
         table = pd.read_pickle(output)
@@ -214,7 +303,7 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock)
     return len(table), len(plan)
 
 
-def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=True):
+def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=True, keep_work=False):
     """Run videos independently, log progress and optionally merge all outputs."""
     if min(parts, workers, log_every) < 1:
         raise ValueError('Parts, workers and log interval must be positive')
@@ -224,12 +313,17 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
         drive.mount('/content/drive')
     output.mkdir(parents=True, exist_ok=True)
     videos = pipeline.find_videos()
+    if any(v.stem in ('', '.', '..') for v in videos):
+        raise ValueError('Video names must have a valid file stem')
+    combined_name = f'_combined_dataset_{pipeline.frames}f.zip'
+    if combine and any(v.stem + '.zip' == combined_name for v in videos):
+        raise ValueError(f'Video name conflicts with reserved archive {combined_name}')
     tracker = ProgressTracker(output / 'progress.csv', log_every)
     gpu_lock = threading.Lock()
     completed = []
     failures = 0
     try:
-        pending = [v for v in videos if not (output / v.stem / f'data_{pipeline.frames}f.pkl').exists()]
+        pending = [v for v in videos if not (output / f'{v.stem}.zip').exists()]
         if pending:
             import importlib.util
             import sys
@@ -240,10 +334,20 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
             if not api.model_path.exists():
                 urllib.request.urlretrieve(api.MODEL_URL, api.model_path)
         for video in videos:
-            destination = output / video.stem / f'data_{pipeline.frames}f.pkl'
+            destination = output / f'{video.stem}.zip'
+            root = output / '.work' / video.stem
             try:
-                words, actual_parts = preprocess_video(api, video, output / '.work' / video.stem,
-                                                      destination, parts, workers, pipeline.frames, gpu_lock)
+                fingerprint = source_fingerprint(video, parts, pipeline.frames)
+                if destination.exists():
+                    summary = read_archive_summary(destination, fingerprint)
+                else:
+                    legacy = output / video.stem / f'data_{pipeline.frames}f.pkl'
+                    data_path = legacy if legacy.exists() and (root / 'manifest.json').exists() else root / f'data_{pipeline.frames}f.pkl'
+                    words, actual_parts = preprocess_video(api, video, root, data_path, parts, workers,
+                                                           pipeline.frames, gpu_lock)
+                    summary = archive_video(root, data_path, destination, fingerprint, words,
+                                            actual_parts, keep_work=keep_work)
+                words, actual_parts = summary['words'], summary['parts']
                 completed.append(destination)
                 tracker.record(video.name, 'complete', words, actual_parts, destination)
                 print(video.name, 'complete:', words, 'words')
@@ -251,14 +355,19 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
                 failures += 1
                 tracker.record(video.name, 'failed', error=exc)
                 print(video.name, 'failed:', exc)
+            finally:
+                api.kill()
     finally:
         tracker.save()
     if combine:
         import pandas as pd
         if completed:
-            merged = pd.concat([pd.read_pickle(path) for path in completed], ignore_index=True)
-            save_dataframe(output / f'dataset_{pipeline.frames}f.pkl', merged)
-            print('Combined dataset:', output / f'dataset_{pipeline.frames}f.pkl')
+            merged = pd.concat([read_archived_table(path) for path in completed], ignore_index=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                data_path = Path(tmp) / f'dataset_{pipeline.frames}f.pkl'
+                save_dataframe(data_path, merged)
+                write_zip(output / combined_name, [(data_path.name, data_path)])
+            print('Combined dataset:', output / combined_name)
     print('Progress log:', output / 'progress.csv')
     print('Videos completed:', len(completed), 'failed:', failures)
     return failures

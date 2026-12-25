@@ -3,8 +3,10 @@ import json
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -106,6 +108,79 @@ class SplitTests(unittest.TestCase):
                 with patch.object(prep, 'cut_video', side_effect=AssertionError('should resume')):
                     self.assertEqual(prep.preprocess_video(FakeAPI, video, root / 'state', output,
                                                           4, 4, 29, threading.Lock()), (8, 4))
+
+    def test_zip_preserves_files_and_cleans_only_after_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'preprocessed'
+            work = output / '.work' / 'video'
+            work.mkdir(parents=True)
+            video = Path(tmp) / 'video.mp4'
+            video.write_bytes(b'video')
+            fingerprint = prep.source_fingerprint(video, 4, 29)
+            table = pd.DataFrame([dict(video='video.mp4', word='hello')])
+            data = work / 'data_29f.pkl'
+            table.to_pickle(data)
+            (work / 'manifest.json').write_text('{}')
+            (work / 'parts').mkdir()
+            (work / 'parts' / 'clip.json').write_text('[]')
+            destination = output / 'video.zip'
+            with patch.object(prep, 'write_zip', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    prep.archive_video(work, data, destination, fingerprint, 1, 1)
+            self.assertTrue(data.exists())
+            prep.archive_video(work, data, destination, fingerprint, 1, 1)
+            self.assertFalse(work.exists())
+            self.assertTrue(video.exists())
+            with zipfile.ZipFile(destination) as archive:
+                self.assertIsNone(archive.testzip())
+                self.assertIn('work/parts/clip.json', archive.namelist())
+                self.assertEqual(archive.namelist().count('data_29f.pkl'), 1)
+            self.assertEqual(prep.read_archive_summary(destination, fingerprint)['words'], 1)
+            pd.testing.assert_frame_equal(prep.read_archived_table(destination), table)
+            with self.assertRaises(ValueError):
+                prep.read_archive_summary(destination, dict(fingerprint, parts=2))
+
+    def test_keep_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            work = output / '.work' / 'video'
+            work.mkdir(parents=True)
+            data = work / 'data_29f.pkl'
+            pd.DataFrame().to_pickle(data)
+            prep.archive_video(work, data, output / 'video.zip', {'frames': 29}, 0, 0,
+                               keep_work=True)
+            self.assertTrue(data.exists())
+
+    def test_run_archives_and_resumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            video = base / 'video.mp4'
+            video.write_bytes(b'video')
+            api = SimpleNamespace(run=Mock(), setup_talknet=Mock(), kill=Mock(),
+                                  model_path=video, MODEL_URL='unused')
+            pipeline = SimpleNamespace(output=base / 'out', frames=29, find_videos=lambda: [video])
+
+            def fake_process(api, source, root, destination, *args):
+                root.mkdir(parents=True)
+                pd.DataFrame([dict(video=source.name, word='hello')]).to_pickle(destination)
+                return 1, 1
+
+            with patch.object(prep, 'preprocess_video', side_effect=fake_process):
+                self.assertEqual(prep.run_preprocessed(api, pipeline), 0)
+            output = pipeline.output / 'preprocessed'
+            self.assertTrue((output / 'video.zip').exists())
+            self.assertTrue((output / '_combined_dataset_29f.zip').exists())
+            self.assertTrue((output / 'progress.csv').exists())
+            with patch.object(prep, 'preprocess_video', side_effect=AssertionError('should resume')):
+                self.assertEqual(prep.run_preprocessed(api, pipeline), 0)
+            self.assertEqual(api.kill.call_count, 2)
+
+    def test_kill_releases_unused_cuda_cache(self):
+        import lip_pipeline
+        cuda = SimpleNamespace(is_available=Mock(return_value=True), empty_cache=Mock())
+        with patch.dict('sys.modules', {'torch': SimpleNamespace(cuda=cuda)}):
+            lip_pipeline.kill()
+        cuda.empty_cache.assert_called_once()
 
 
 if __name__ == '__main__':

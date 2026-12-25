@@ -1,5 +1,5 @@
 """videos -> Whisper -> MFA -> TalkNet -> lip crops -> DataFrame of tensors. Colab, T4 GPU."""
-import difflib, io, json, os, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
+import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
 from pathlib import Path
 import numpy as np
 
@@ -15,6 +15,19 @@ MIN_VISIBLE, SIZE, SCALE = 0.8, 96, 1.8
 
 def run(*cmd):
     subprocess.run([str(c) for c in cmd], check=True)
+
+
+def kill():
+    """Release unused memory owned by this Python process's CUDA allocator."""
+    gc.collect()
+    torch = sys.modules.get('torch')
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except RuntimeError as exc:
+        print('GPU cleanup warning:', exc)
 
 
 def whisper_step(videos, corpus_folder):
@@ -310,6 +323,8 @@ class LipPipeline:
                     self.build_table(folder)
                 except Exception as e:
                     print(video.name, "failed:", e)
+                finally:
+                    kill()
 
 
 def main():
@@ -324,6 +339,7 @@ def main():
     parser.add_argument("--workers", type=int, default=4, help="parallel part workers")
     parser.add_argument("--log-every", type=int, default=3, help="save CSV after this many videos")
     parser.add_argument("--no-combine", action="store_true", help="skip the combined dataset file")
+    parser.add_argument("--keep-work", action="store_true", help="keep staging files after ZIP verification")
     args = parser.parse_args()
     if min(args.frames, args.batch, args.parts, args.workers, args.log_every) < 1:
         parser.error("frames, batch, parts, workers and log-every must be positive")
@@ -332,11 +348,14 @@ def main():
         from lip_preprocess import run_preprocessed
         failures = run_preprocessed(sys.modules[__name__], pipeline, parts=args.parts,
                                     workers=args.workers, log_every=args.log_every,
-                                    combine=not args.no_combine)
+                                    combine=not args.no_combine, keep_work=args.keep_work)
         if failures:
             raise SystemExit(1)
     else:
-        pipeline.run()
+        try:
+            pipeline.run()
+        finally:
+            kill()
 
 
 if __name__ == "__main__":
