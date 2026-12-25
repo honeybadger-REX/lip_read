@@ -11,6 +11,16 @@ flowchart LR
     E --> F[💾 DataFrame<br/>of tensors]
 ```
 
+## Version 2 plan — divide and conquer
+
+Use the word timestamps in the alignment JSON to divide a long video into smaller chunks, process the chunks, and merge the results in time order.
+
+1. **Divide** — Read each word's `start` and `end` times from JSON. Group nearby words into manageable chunks, preferably cutting at pauses between words. Keep the original timestamps and each chunk's time offset.
+2. **Process** — Extract the frames for each chunk and match them to the word intervals. Crop the mouth in each frame, then stack the frames for each word in chronological order into a tensor of shape `[T, 96, 96]`.
+3. **Merge** — Combine the word records from the chunks using their original word order and timestamps. If chunks overlap, use stable word IDs to remove duplicates. Apply the configured padding or trimming when writing the final tensors.
+
+This is the planned version 2 workflow. The current version may still process a whole video at a time.
+
 ## Example video
 
 [Watch the example video](examples/download.mp4). To use it as input, copy it into the videos folder from the repository root.
