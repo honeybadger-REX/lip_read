@@ -4,14 +4,16 @@ from pathlib import Path
 import numpy as np
 from lip_audio import needs_alignment_audio, prepare_audio, remove_processed_audio
 from lip_export import export_frames, legacy_fingerprint, write_dataset_csv
+from lip_models import WhisperSession
 
-__version__ = "2.2"
+__version__ = "2.3"
 
 home = Path(os.environ.get("LIP_READ_HOME", Path.home() / ".lip_read"))
 tools = home / "mfa_tools"
 mamba = tools / "bin/micromamba"
 repo = home / "TalkNet-ASD"
 model_path = home / "face_landmarker.task"
+_mfa_models_ready = False
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
 MIN_VISIBLE, SIZE, SCALE = 0.8, 96, 1.8
@@ -49,28 +51,30 @@ def kill():
         print('GPU cleanup warning:', exc)
 
 
-def whisper_step(videos, corpus_folder, audio_paths=None):
+def whisper_step(videos, corpus_folder, audio_paths=None, session=None):
     todo = [v for v in videos if not (corpus_folder / v.stem / "align.json").exists()]
     if not todo:
         return
-    run(sys.executable, "-m", "pip", "install", "-q", "openai-whisper")
-    import torch, whisper
-    model = whisper.load_model("large-v3", device="cuda")
-    for video in todo:
-        out = corpus_folder / video.stem
-        out.mkdir(parents=True, exist_ok=True)
-        wav = audio_paths[video] if audio_paths and video in audio_paths else out / f"{video.stem}.wav"
-        if not (audio_paths and video in audio_paths):
-            run("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", wav)
-        result = model.transcribe(str(wav), language="en", word_timestamps=True,
-                                  condition_on_previous_text=False)
-        words = [{"word": w["word"].strip(), "start": round(float(w["start"]), 3),
-                  "end": round(float(w["end"]), 3), "conf": round(float(w["probability"]), 3)}
-                 for s in result["segments"] for w in s.get("words", [])]
-        (out / "align.json").write_text(json.dumps({"video": video.name, "words": words}, indent=2))
-        print("Whisper:", video.name, len(words), "words")
-    del model
-    torch.cuda.empty_cache()
+    import importlib.util
+    if (session is None or session.backend == 'openai') and importlib.util.find_spec('whisper') is None:
+        run(sys.executable, '-m', 'pip', 'install', '-q', 'openai-whisper')
+    session = session or WhisperSession()
+    try:
+        with session.use() as model:
+            for video in todo:
+                out = corpus_folder / video.stem
+                out.mkdir(parents=True, exist_ok=True)
+                wav = audio_paths[video] if audio_paths and video in audio_paths else out / f"{video.stem}.wav"
+                if not (audio_paths and video in audio_paths):
+                    run("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", wav)
+                result = model.transcribe(wav)
+                words = [{"word": w["word"].strip(), "start": round(float(w["start"]), 3),
+                          "end": round(float(w["end"]), 3), "conf": round(float(w["probability"]), 3)}
+                         for s in result["segments"] for w in s.get("words", [])]
+                (out / "align.json").write_text(json.dumps({"video": video.name, "words": words}, indent=2))
+                print("Whisper:", video.name, len(words), "words")
+    finally:
+        kill()
 
 
 def mfa(*args):
@@ -78,11 +82,16 @@ def mfa(*args):
 
 
 def mfa_step(folders, corpus_folder, audio_paths=None):
+    global _mfa_models_ready
     todo = {}
-    for js in [f / "align.json" for f in folders]:
+    for i, js in enumerate(f / 'align.json' for f in folders):
         data = json.loads(js.read_text())
         if data["words"] and not any("mfa_start" in w for w in data["words"]):
-            todo[js.parent.name] = data
+            folder = js.parent
+            wav = ((audio_paths or {}).get(folder) or (audio_paths or {}).get(folder.name)
+                   or folder / f'{folder.name}.wav')
+            # Temporary corpus IDs stay unique even when videos share a filename.
+            todo[f'v{i:06d}'] = (js, data, wav)
     if not todo:
         return
     (tools / "bin").mkdir(parents=True, exist_ok=True)
@@ -92,13 +101,15 @@ def mfa_step(folders, corpus_folder, audio_paths=None):
     if not (tools / "root/envs/mfa").exists():
         run(mamba, "create", "-y", "-q", "-r", tools / "root", "-n", "mfa",
             "-c", "conda-forge", "montreal-forced-aligner")
-    for kind in ("acoustic", "dictionary"):
-        mfa("model", "download", kind, "english_us_arpa")
+    if not _mfa_models_ready:
+        for kind in ("acoustic", "dictionary"):
+            mfa("model", "download", kind, "english_us_arpa")
+        _mfa_models_ready = True
 
     norm = lambda s: re.sub(r"[^a-z']", "", s.lower())
     with tempfile.TemporaryDirectory() as tmp:
         src, out, chunks = Path(tmp) / "in", Path(tmp) / "out", {}
-        for stem, data in todo.items():
+        for stem, (js, data, wav) in todo.items():
             words = data["words"]
             groups = [[0]]
             for i in range(1, len(words)):
@@ -108,7 +119,6 @@ def mfa_step(folders, corpus_folder, audio_paths=None):
                 else:
                     g.append(i)
             (src / stem).mkdir(parents=True)
-            wav = audio_paths[stem] if audio_paths and stem in audio_paths else corpus_folder / stem / f"{stem}.wav"
             with wave.open(str(wav), "rb") as f:
                 sr = f.getframerate()
                 for n, g in enumerate(groups):
@@ -127,7 +137,7 @@ def mfa_step(folders, corpus_folder, audio_paths=None):
             res = out / stem / f"{name}.json"
             if not res.exists():
                 continue
-            words = todo[stem]["words"]
+            words = todo[stem][1]['words']
             entries = [e for e in json.loads(res.read_text())["tiers"]["words"]["entries"] if e[2]]
             match = difflib.SequenceMatcher(None, [norm(words[i]["word"]) for i in idx],
                                             [norm(e[2]) for e in entries], autojunk=False)
@@ -135,8 +145,8 @@ def mfa_step(folders, corpus_folder, audio_paths=None):
                 for k in range(size):
                     s, e, _ = entries[b + k]
                     words[idx[a + k]].update(mfa_start=round(s + offset, 3), mfa_end=round(e + offset, 3))
-    for stem, data in todo.items():
-        (corpus_folder / stem / "align.json").write_text(json.dumps(data, indent=2))
+    for js, data, _ in todo.values():
+        js.write_text(json.dumps(data, indent=2))
 
 
 def setup_talknet():
@@ -169,7 +179,7 @@ def speaking_faces(tracks, scores):
     return best
 
 
-def talknet_step(folder, video):
+def talknet_step(folder, video, worker=None):
     import cv2
     import numpy as np
 
@@ -179,8 +189,11 @@ def talknet_step(folder, video):
 
     with tempfile.TemporaryDirectory() as tmp:
         shutil.copy(video, Path(tmp) / f"clip{video.suffix}")
-        subprocess.run([sys.executable, "demoTalkNet.py", "--videoName", "clip",
-                        "--videoFolder", tmp], cwd=repo, check=True)
+        if worker is None:
+            subprocess.run([sys.executable, "demoTalkNet.py", "--videoName", "clip",
+                            "--videoFolder", tmp], cwd=repo, check=True)
+        else:
+            worker.run(tmp)
         work = Path(tmp) / "clip"
         tracks = pickle.loads((work / "pywork" / "tracks.pckl").read_bytes())
         scores = pickle.loads((work / "pywork" / "scores.pckl").read_bytes())
@@ -284,11 +297,18 @@ class LipPipeline:
             base_options=BaseOptions(model_asset_path=str(model_path)), num_faces=2))
         data = json.loads((folder / "align_clean.json").read_text())
         kept = []
+        # A frame may occur in several word intervals. Detect its landmarks once.
+        landmark_cache = {}
         with np.load(folder / "faces.npz") as faces, \
              zipfile.ZipFile(folder / "mouth.npz", "w", zipfile.ZIP_DEFLATED) as out:
             for word in data["words"]:
                 frames = faces[word["clip"]]
-                crops, _ = crop_word(frames, [lip_points(detector, mp, f) for f in frames])
+                points = []
+                for index, frame in zip(word['frames'], frames):
+                    if index not in landmark_cache:
+                        landmark_cache[index] = lip_points(detector, mp, frame)
+                    points.append(landmark_cache[index])
+                crops, _ = crop_word(frames, points)
                 if crops is None:
                     continue
                 buffer = io.BytesIO()
@@ -372,11 +392,22 @@ def main():
     parser.add_argument("--workers", type=int, default=4, help="parallel part workers")
     parser.add_argument("--log-every", type=int, default=3, help="save CSV after this many videos")
     parser.add_argument("--no-combine", action="store_true", help="skip the combined dataset file")
-    parser.add_argument("--keep-work", action="store_true", help="keep staging files after ZIP verification")
+    parser.add_argument("--keep-work", action="store_true", help="keep staging files after successful export")
     parser.add_argument("--transcribe-chunk-seconds", type=int, default=0,
                         help="split audio into fixed windows before Whisper; 0 keeps whole-video transcription")
     parser.add_argument("--transcribe-overlap", type=float, default=2,
                         help="seconds of context on each side of a transcription window")
+    parser.add_argument('--reuse-models', action='store_true',
+                        help='reuse Whisper, TalkNet and face detector; offload to RAM between jobs')
+    parser.add_argument('--asr-backend', choices=('openai', 'faster-whisper'), default='openai')
+    parser.add_argument('--asr-batch-size', type=int, default=1, help='faster-whisper inference batch size')
+    parser.add_argument('--mfa-batch-size', type=int, default=4, help='videos per MFA batch')
+    parser.add_argument('--output-style', choices=('small', 'large'), default='large',
+                        help='small writes NPY + CSV; large also writes ZIP/pickle and intermediates')
+    parser.add_argument('--async-stages', action='store_true', help='overlap stages on local runs, disabled in Colab')
+    parser.add_argument('--video-frames-once', action='store_true',
+                        help='run TalkNet once on the whole video, then assign words to timestamp parts')
+    parser.add_argument('--queue-depth', type=int, default=2, help='maximum queued batches in async mode')
     args = parser.parse_args()
     if min(args.frames, args.batch, args.parts, args.workers, args.log_every) < 1:
         parser.error("frames, batch, parts, workers and log-every must be positive")
@@ -386,6 +417,13 @@ def main():
         parser.error("transcription overlap must be less than half the chunk length")
     if args.transcribe_chunk_seconds and not args.preprocess:
         parser.error("transcription chunks require --preprocess")
+    if min(args.asr_batch_size, args.mfa_batch_size, args.queue_depth) < 1:
+        parser.error('batch sizes and queue depth must be positive')
+    if args.asr_batch_size > 1 and args.asr_backend != 'faster-whisper':
+        parser.error('--asr-batch-size > 1 requires --asr-backend faster-whisper')
+    if not args.preprocess and (args.reuse_models or args.async_stages or args.video_frames_once or args.asr_backend != 'openai'
+                                or args.output_style != 'large' or args.mfa_batch_size != 4):
+        parser.error('fast pipeline options require --preprocess')
     pipeline = LipPipeline(args.input, args.output, args.frames, args.batch)
     if args.preprocess:
         from lip_preprocess import run_preprocessed
@@ -393,7 +431,11 @@ def main():
                                     workers=args.workers, log_every=args.log_every,
                                     combine=not args.no_combine, keep_work=args.keep_work,
                                     transcribe_chunk_seconds=args.transcribe_chunk_seconds,
-                                    transcribe_overlap=args.transcribe_overlap)
+                                    transcribe_overlap=args.transcribe_overlap, reuse_models=args.reuse_models,
+                                    asr_backend=args.asr_backend, asr_batch_size=args.asr_batch_size,
+                                    mfa_batch_size=args.mfa_batch_size, output_style=args.output_style,
+                                    async_stages=args.async_stages, queue_depth=args.queue_depth,
+                                    video_frames_once=args.video_frames_once)
         if failures:
             raise SystemExit(1)
     else:

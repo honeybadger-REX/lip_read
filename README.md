@@ -2,9 +2,9 @@
 
 Turns talking videos into a lip reading dataset: word, times and lip frames.
 
-**Version 2.2** · [Quick start](#version-22-quick-start)
+**Version 2.3** · [Quick start](#version-23-quick-start)
 
-## Version 2.2 quick start
+## Version 2.3 quick start
 
 Open [Google Colab](https://colab.research.google.com/), create a notebook and select **Runtime → Change runtime type → GPU**. Run each cell in order.
 
@@ -62,7 +62,7 @@ If your videos are inside shared ZIPs, use the [shared ZIP instructions](#using-
   --no-combine
 ```
 
-Results appear in `MyDrive/lip_dataset_chunked/preprocessed/` as one ZIP per video and a `progress.csv` file. Start with a short video to check the output. The first run downloads models and the GPU workflow is still experimental.
+Results appear in `MyDrive/lip_dataset_chunked/preprocessed/` as video ZIPs, `dataset.csv`, `frames/`, and `progress.csv`. Start with a short video to check the output. The first run downloads models and the GPU workflow is still experimental.
 
 ### What the command means
 
@@ -124,6 +124,48 @@ flowchart LR
     D --> E[🟩 MediaPipe<br/>lip crop]
     E --> F[💾 DataFrame<br/>of tensors]
 ```
+
+## Version 2.3 performance options
+
+These options require `--preprocess`. Start with a short video and use a new output folder when changing transcription or frame-processing settings. End-to-end GPU performance and output quality still need benchmarking.
+
+### Local VS Code / Linux or WSL
+
+```bash
+python lip_pipeline.py videos output_fast \
+  --preprocess --async-stages --queue-depth 2 \
+  --mfa-batch-size 4 --parts 4 --workers 2 \
+  --video-frames-once --output-style small
+```
+
+`--async-stages` overlaps audio preparation and alignment for upcoming batches with video processing. The queue is bounded by `--queue-depth`. GPU jobs are serialized on the single GPU. This option is disabled in Colab.
+
+### Google Colab
+
+Run the setup and Drive mounting cells in the quick start first. Colab uses the sequential stage scheduler.
+
+```python
+!python /content/lip_read/lip_pipeline.py \
+  /content/lip_videos /content/drive/MyDrive/lip_dataset_v23 \
+  --preprocess --transcribe-chunk-seconds 60 --transcribe-overlap 2 \
+  --parts 4 --workers 4 --mfa-batch-size 4 --output-style small
+```
+
+### Selectable settings
+
+| Option | Behavior |
+|---|---|
+| `--reuse-models` | Reuses Whisper, TalkNet and S³FD models. Offloads them to CPU between jobs to free GPU memory. This uses additional RAM and transfers can take time. |
+| `--asr-backend faster-whisper --asr-batch-size 4` | Enables batched inference within each audio file/window. Install with `pip install faster-whisper` first. The backend uses different transcription settings and may change words or timestamps. |
+| `--mfa-batch-size 4` | Aligns up to four videos in one MFA run. A failed batch is retried one video at a time. Default is 4. |
+| `--video-frames-once` | Runs one TalkNet pass on the whole video, caches MediaPipe landmarks per frame, then assigns words to timestamp parts. It avoids separate TalkNet runs per part. Long videos may need more RAM and disk. The upstream TalkNet demo still creates intermediate video frames internally. |
+| `--workers 4` | Controls parallel part workers when `--video-frames-once` is off. Try smaller values on a limited CPU. |
+| `--output-style small` | Saves `dataset.csv` and per-word `.npy` files without final video ZIPs or pickles. Completed staging files are removed unless `--keep-work` is set. |
+| `--output-style large` | Keeps the previous ZIP/pickle and intermediate output, plus the CSV and `.npy` files. This is the default. |
+
+The small format stores resume information in `.completed/` and per-video indices in `frames/`. Copy `dataset.csv` and `frames/` together to load the relative paths on another machine. Many small files can be slow on Drive. For a single video or limited RAM, start without `--reuse-models` and `--video-frames-once`.
+
+The optional batched backend uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Compare word labels, timestamp alignment, retained samples, runtime and peak memory on the same videos before choosing a configuration.
 
 ## Models and sources
 

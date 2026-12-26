@@ -33,7 +33,8 @@ def save_dataframe(path, table):
     os.replace(temporary, path)
 
 
-def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcribe_overlap=2):
+def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcribe_overlap=2,
+                       asr_config=None, video_frames_once=False):
     video = Path(video).resolve()
     stat = video.stat()
     fingerprint = dict(source=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
@@ -41,6 +42,10 @@ def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcr
     if transcribe_chunk_seconds:
         fingerprint['transcription'] = dict(chunk_seconds=transcribe_chunk_seconds,
                                             overlap=transcribe_overlap)
+    if asr_config:
+        fingerprint['asr_backend'] = asr_config
+    if video_frames_once:
+        fingerprint['video_frames_once'] = True
     return fingerprint
 
 
@@ -248,7 +253,8 @@ def cut_video(video, destination, start, end):
                    check=True)
 
 
-def process_part(api, video, root, part_index, part, words, frames, gpu_lock):
+def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
+                 talknet_worker=None, whole_source=False):
     """Process one part with its own pipeline object and persistent results."""
     import pandas as pd
 
@@ -259,16 +265,20 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock):
         return result_path
     state.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
-        clip = Path(tmp) / f'part_{part_index:03d}.mp4'
-        cut_video(video, clip, start, end)
+        clip = video if whole_source else Path(tmp) / f'part_{part_index:03d}.mp4'
+        if not whole_source:
+            cut_video(video, clip, start, end)
         pipeline = api.LipPipeline(clip.parent, state, frames_per_word=frames, batch_size=1)
-        folder = state / clip.stem
+        folder = state / f'part_{part_index:03d}'
         folder.mkdir(parents=True, exist_ok=True)
         atomic_json(folder / 'align.json', {'video': video.name,
                     'words': relative_words(words, start, first, last)})
         # Serialize GPU-heavy TalkNet runs. Other part work can run concurrently.
         with gpu_lock:
-            api.talknet_step(folder, clip)
+            if talknet_worker is None:
+                api.talknet_step(folder, clip)
+            else:
+                api.talknet_step(folder, clip, worker=talknet_worker)
         pipeline.crop_step(folder)
         pipeline.build_table(folder)
         table = pd.read_pickle(folder / f'data_{frames}f.pkl')
@@ -286,14 +296,12 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock):
     return result_path
 
 
-def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
-                     transcribe_chunk_seconds=0, transcribe_overlap=2):
-    """Align the source, split at safe timestamps, process and merge parts."""
-    import pandas as pd
-
-    video, root, output = Path(video).resolve(), Path(root), Path(output)
+def prepare_video_state(video, root, parts, frames, transcribe_chunk_seconds=0, transcribe_overlap=2,
+                        asr_config=None, video_frames_once=False):
+    video, root = Path(video).resolve(), Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    fingerprint = source_fingerprint(video, parts, frames, transcribe_chunk_seconds, transcribe_overlap)
+    fingerprint = source_fingerprint(video, parts, frames, transcribe_chunk_seconds, transcribe_overlap,
+                                     asr_config, video_frames_once)
     manifest = root / 'manifest.json'
     if manifest.exists():
         if json.loads(manifest.read_text(encoding='utf-8')) != fingerprint:
@@ -302,35 +310,60 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
         if any(root.iterdir()):
             raise ValueError('Unrecognized staging directory. Choose a different output folder.')
         atomic_json(manifest, fingerprint)
+    return fingerprint
+
+
+def alignment_source(root, video):
+    return Path(root) / 'source' / Path(video).stem
+
+
+def alignment_needs_audio(root, video):
+    alignment = alignment_source(root, video) / 'align.json'
+    if not alignment.exists():
+        return True
+    try:
+        saved = json.loads(alignment.read_text(encoding='utf-8'))
+        if not isinstance(saved, dict) or not isinstance(saved.get('words'), list):
+            raise ValueError('Incomplete source checkpoint')
+    except (ValueError, OSError):
+        alignment.rename(alignment.with_name(f'align.invalid-{os.stat(alignment).st_mtime_ns}.json'))
+        return True
+    if (Path(root) / 'alignment_complete.json').exists():
+        return False
+    return bool(saved['words']) and not any('mfa_start' in w for w in saved['words'])
+
+
+def transcribe_video(api, video, root, audio, seconds, overlap, session=None):
+    source_root = Path(root) / 'source'
+    if seconds:
+        from lip_chunks import transcribe_windows
+        transcribe_windows(api, video, source_root, Path(root) / 'transcription_chunks',
+                           seconds, overlap, audio_path=audio, session=session)
+    else:
+        api.whisper_step([video], source_root, audio_paths={video: audio}, session=session)
+
+
+def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
+                     transcribe_chunk_seconds=0, transcribe_overlap=2, session=None, talknet_worker=None,
+                     asr_config=None, video_frames_once=False):
+    """Align the source, split at safe timestamps, process and merge parts."""
+    import pandas as pd
+
+    video, root, output = Path(video).resolve(), Path(root), Path(output)
+    prepare_video_state(video, root, parts, frames, transcribe_chunk_seconds, transcribe_overlap,
+                        asr_config, video_frames_once)
     if output.exists():
         table = pd.read_pickle(output)
         return len(table), int(table['part'].nunique()) if len(table) else 0
     source_root = root / 'source'
-    source = source_root / video.stem
-    alignment = source / 'align.json'
-    saved = None
-    if alignment.exists():
-        try:
-            saved = json.loads(alignment.read_text(encoding='utf-8'))
-            if not isinstance(saved, dict) or not isinstance(saved.get('words'), list):
-                raise ValueError('Incomplete source checkpoint')
-        except (ValueError, OSError):
-            # Preserve an interrupted checkpoint before regenerating it.
-            alignment.rename(alignment.with_name(f'align.invalid-{os.stat(alignment).st_mtime_ns}.json'))
-            saved = None
-    needs_audio = saved is None or (bool(saved['words']) and
-                                    not any('mfa_start' in w for w in saved['words']))
-    if needs_audio:
+    source = alignment_source(root, video)
+    if alignment_needs_audio(root, video):
         output_root = root.parent.parent
         metadata_folder = output_root / 'audio_metadata'
         audio = prepare_audio(video, output_root / 'audio', metadata_folder, root.name)
-        if transcribe_chunk_seconds:
-            from lip_chunks import transcribe_windows
-            transcribe_windows(api, video, source_root, root / 'transcription_chunks',
-                               transcribe_chunk_seconds, transcribe_overlap, audio_path=audio)
-        else:
-            api.whisper_step([video], source_root, audio_paths={video: audio})
+        transcribe_video(api, video, root, audio, transcribe_chunk_seconds, transcribe_overlap, session)
         api.mfa_step([source], source_root, audio_paths={video.stem: audio})
+        atomic_json(root / 'alignment_complete.json', {'complete': True})
         remove_processed_audio(audio, metadata_folder, root.name)
     words = json.loads((source / 'align.json').read_text(encoding='utf-8'))['words']
     plan = plan_parts(words, video_duration(video), parts)
@@ -340,91 +373,30 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
                                       'word_id', 'video_id', 'source_path', 'part', 'part_start', 'part_end'])
         save_dataframe(output, empty)
         return 0, 0
-    with ThreadPoolExecutor(max_workers=min(workers, len(plan))) as pool:
-        futures = [pool.submit(process_part, api, video, root, i, part, words, frames, gpu_lock)
-                   for i, part in enumerate(plan)]
-        paths = [future.result() for future in futures]
-    table = pd.concat([pd.read_pickle(path) for path in paths], ignore_index=True)
+    if video_frames_once:
+        whole = (0.0, plan[-1][1], 0, len(words))
+        path = process_part(api, video, root, 0, whole, words, frames, gpu_lock, talknet_worker, True)
+        table = pd.read_pickle(path)
+        if len(table):
+            by_word = {word_id: (i, start, end) for i, (start, end, first, last) in enumerate(plan)
+                       for word_id in range(first, last)}
+            table['part'] = [by_word[w][0] for w in table['word_id']]
+            table['part_start'] = [by_word[w][1] for w in table['word_id']]
+            table['part_end'] = [by_word[w][2] for w in table['word_id']]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(plan))) as pool:
+            futures = [pool.submit(process_part, api, video, root, i, part, words, frames, gpu_lock,
+                                   *([talknet_worker] if talknet_worker else []))
+                       for i, part in enumerate(plan)]
+            paths = [future.result() for future in futures]
+        table = pd.concat([pd.read_pickle(path) for path in paths], ignore_index=True)
     if len(table):
         table = table.sort_values(['word_id'], kind='stable').reset_index(drop=True)
     save_dataframe(output, table)
     return len(table), len(plan)
 
 
-def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=True, keep_work=False,
-                     transcribe_chunk_seconds=0, transcribe_overlap=2):
-    """Run videos independently, log progress and optionally merge all outputs."""
-    if min(parts, workers, log_every) < 1:
-        raise ValueError('Parts, workers and log interval must be positive')
-    output = pipeline.output / 'preprocessed'
-    api.ensure_drive_mounted(pipeline.input, pipeline.output)
-    output.mkdir(parents=True, exist_ok=True)
-    videos = pipeline.find_videos(allow_duplicate_stems=True)
-    if any(v.stem in ('', '.', '..') for v in videos):
-        raise ValueError('Video names must have a valid file stem')
-    keys = video_keys(videos, pipeline.input)
-    combined_name = f'_combined_dataset_{pipeline.frames}f.zip'
-    if combine and any(keys[v] + '.zip' == combined_name for v in videos):
-        raise ValueError(f'Video name conflicts with reserved archive {combined_name}')
-    tracker = ProgressTracker(output / 'progress.csv', log_every)
-    gpu_lock = threading.Lock()
-    completed = []
-    failures = 0
-    try:
-        pending = [v for v in videos if not (output / f'{keys[v]}.zip').exists()]
-        if pending:
-            import importlib.util
-            import sys
-            import urllib.request
-            if importlib.util.find_spec('mediapipe') is None:
-                api.run(sys.executable, '-m', 'pip', 'install', '-q', 'mediapipe')
-            api.setup_talknet()
-            if not api.model_path.exists():
-                urllib.request.urlretrieve(api.MODEL_URL, api.model_path)
-        for video in videos:
-            video_id = keys[video]
-            destination = output / f'{video_id}.zip'
-            root = output / '.work' / video_id
-            try:
-                fingerprint = source_fingerprint(video, parts, pipeline.frames,
-                                                 transcribe_chunk_seconds, transcribe_overlap)
-                if destination.exists():
-                    summary = read_archive_summary(destination, fingerprint)
-                else:
-                    legacy = output / video_id / f'data_{pipeline.frames}f.pkl'
-                    data_path = legacy if legacy.exists() and (root / 'manifest.json').exists() else root / f'data_{pipeline.frames}f.pkl'
-                    words, actual_parts = preprocess_video(api, video, root, data_path, parts, workers,
-                                                           pipeline.frames, gpu_lock,
-                                                           transcribe_chunk_seconds, transcribe_overlap)
-                    summary = archive_video(root, data_path, destination, fingerprint, words,
-                                            actual_parts, keep_work=keep_work)
-                if not frame_export_exists(output, video_id, fingerprint):
-                    export_frames(read_archived_table(destination), output, video_id, fingerprint)
-                words, actual_parts = summary['words'], summary['parts']
-                completed.append(destination)
-                tracker.record(video_id, 'complete', words, actual_parts, destination)
-                if len(completed) % log_every == 0:
-                    write_dataset_csv(output)
-                print(video.name, 'complete:', words, 'words')
-            except Exception as exc:
-                failures += 1
-                tracker.record(video_id, 'failed', error=exc)
-                print(video.name, 'failed:', exc)
-            finally:
-                api.kill()
-    finally:
-        tracker.save()
-        if (output / 'frames').is_dir():
-            write_dataset_csv(output)
-    if combine:
-        import pandas as pd
-        if completed:
-            merged = pd.concat([read_archived_table(path) for path in completed], ignore_index=True)
-            with tempfile.TemporaryDirectory() as tmp:
-                data_path = Path(tmp) / f'dataset_{pipeline.frames}f.pkl'
-                save_dataframe(data_path, merged)
-                write_zip(output / combined_name, [(data_path.name, data_path)])
-            print('Combined dataset:', output / combined_name)
-    print('Progress log:', output / 'progress.csv')
-    print('Videos completed:', len(completed), 'failed:', failures)
-    return failures
+
+def run_preprocessed(api, pipeline, **options):
+    from lip_run import run_pipeline
+    return run_pipeline(api, pipeline, **options)

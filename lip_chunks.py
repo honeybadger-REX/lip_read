@@ -56,7 +56,7 @@ def merge_words(chunks):
     return [item[3] for item in sorted(result, key=lambda item: item[0])]
 
 
-def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap, audio_path=None):
+def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap, audio_path=None, session=None):
     """Reuse one Whisper model across windows; checkpoint each window on disk."""
     source = Path(source_root) / video.stem
     source.mkdir(parents=True, exist_ok=True)
@@ -84,12 +84,12 @@ def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap, au
         except (OSError, ValueError, KeyError, TypeError):
             missing.append(i)
     if missing:
-        if importlib.util.find_spec('whisper') is None:
+        if (session is None or session.backend == 'openai') and importlib.util.find_spec('whisper') is None:
             api.run(sys.executable, '-m', 'pip', 'install', '-q', 'openai-whisper')
-        import whisper
-        model = whisper.load_model('large-v3', device='cuda')
+        from lip_models import WhisperSession
+        session = session or WhisperSession()
         try:
-            with wave.open(str(wav), 'rb') as audio, tempfile.TemporaryDirectory() as tmp:
+            with session.use() as model, wave.open(str(wav), 'rb') as audio, tempfile.TemporaryDirectory() as tmp:
                 for i in missing:
                     window = windows[i]
                     first, last = round(window['start'] * rate), round(window['end'] * rate)
@@ -100,15 +100,13 @@ def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap, au
                         out.setsampwidth(audio.getsampwidth())
                         out.setframerate(rate)
                         out.writeframes(audio.readframes(last - first))
-                    result = model.transcribe(str(chunk), language='en', word_timestamps=True,
-                                              condition_on_previous_text=False)
+                    result = model.transcribe(chunk)
                     words = [dict(word=w['word'].strip(), start=float(w['start']), end=float(w['end']),
                                   conf=float(w.get('probability', 0)))
                              for segment in result['segments'] for w in segment.get('words', [])]
                     atomic_json(paths[i], dict(window=window, words=words))
                     print('Whisper window:', i + 1, '/', len(windows))
         finally:
-            del model
             api.kill()
     chunks = []
     for path in paths:

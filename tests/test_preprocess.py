@@ -79,7 +79,7 @@ class SplitTests(unittest.TestCase):
             LipPipeline = FakePipeline
 
             @staticmethod
-            def whisper_step(videos, root, audio_paths=None):
+            def whisper_step(videos, root, audio_paths=None, session=None):
                 folder = root / videos[0].stem
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / 'align.json').write_text(json.dumps({'words': sample_words()}))
@@ -169,7 +169,8 @@ class SplitTests(unittest.TestCase):
                                    real_frames=2, frames=np.zeros((29, 96, 96), dtype=np.uint8))]).to_pickle(destination)
                 return 1, 1
 
-            with patch.object(prep, 'preprocess_video', side_effect=fake_process):
+            with patch.object(prep, 'preprocess_video', side_effect=fake_process), \
+                 patch('lip_run.prepare_batch_audio', side_effect=lambda jobs, *args: jobs):
                 self.assertEqual(prep.run_preprocessed(api, pipeline), 0)
             output = pipeline.output / 'preprocessed'
             self.assertTrue((output / 'video.zip').exists())
@@ -258,7 +259,7 @@ class SplitTests(unittest.TestCase):
             video.touch()
             api = SimpleNamespace(whisper_step=Mock(), mfa_step=Mock())
 
-            def transcribe(api, video, source_root, chunk_root, seconds, overlap, audio_path=None):
+            def transcribe(api, video, source_root, chunk_root, seconds, overlap, audio_path=None, session=None):
                 self.assertEqual((seconds, overlap), (4, 1))
                 source = source_root / video.stem
                 source.mkdir(parents=True)
