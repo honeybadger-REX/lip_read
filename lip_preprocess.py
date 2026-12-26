@@ -13,6 +13,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from lip_audio import prepare_audio, remove_processed_audio
 
 
 def atomic_json(path, value):
@@ -306,21 +307,30 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
     source_root = root / 'source'
     source = source_root / video.stem
     alignment = source / 'align.json'
+    saved = None
     if alignment.exists():
         try:
             saved = json.loads(alignment.read_text(encoding='utf-8'))
-            if not isinstance(saved, dict) or not isinstance(saved.get('words'), list) or not (source / f'{video.stem}.wav').exists():
+            if not isinstance(saved, dict) or not isinstance(saved.get('words'), list):
                 raise ValueError('Incomplete source checkpoint')
         except (ValueError, OSError):
             # Preserve an interrupted checkpoint before regenerating it.
             alignment.rename(alignment.with_name(f'align.invalid-{os.stat(alignment).st_mtime_ns}.json'))
-    if transcribe_chunk_seconds:
-        from lip_chunks import transcribe_windows
-        transcribe_windows(api, video, source_root, root / 'transcription_chunks',
-                           transcribe_chunk_seconds, transcribe_overlap)
-    else:
-        api.whisper_step([video], source_root)
-    api.mfa_step([source], source_root)
+            saved = None
+    needs_audio = saved is None or (bool(saved['words']) and
+                                    not any('mfa_start' in w for w in saved['words']))
+    if needs_audio:
+        output_root = root.parent.parent
+        metadata_folder = output_root / 'audio_metadata'
+        audio = prepare_audio(video, output_root / 'audio', metadata_folder, root.name)
+        if transcribe_chunk_seconds:
+            from lip_chunks import transcribe_windows
+            transcribe_windows(api, video, source_root, root / 'transcription_chunks',
+                               transcribe_chunk_seconds, transcribe_overlap, audio_path=audio)
+        else:
+            api.whisper_step([video], source_root, audio_paths={video: audio})
+        api.mfa_step([source], source_root, audio_paths={video.stem: audio})
+        remove_processed_audio(audio, metadata_folder, root.name)
     words = json.loads((source / 'align.json').read_text(encoding='utf-8'))['words']
     plan = plan_parts(words, video_duration(video), parts)
     atomic_json(root / 'split_plan.json', plan)

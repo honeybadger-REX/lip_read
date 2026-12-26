@@ -78,14 +78,14 @@ class SplitTests(unittest.TestCase):
             LipPipeline = FakePipeline
 
             @staticmethod
-            def whisper_step(videos, root):
+            def whisper_step(videos, root, audio_paths=None):
                 folder = root / videos[0].stem
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / 'align.json').write_text(json.dumps({'words': sample_words()}))
                 (folder / f'{videos[0].stem}.wav').touch()
 
             @staticmethod
-            def mfa_step(*args):
+            def mfa_step(*args, **kwargs):
                 pass
 
             @staticmethod
@@ -97,7 +97,9 @@ class SplitTests(unittest.TestCase):
             video = root / 'video.mp4'
             video.write_bytes(b'fake')
             output = root / 'out.pkl'
-            with patch.object(prep, 'cut_video'), patch.object(prep, 'video_duration', return_value=8):
+            with patch.object(prep, 'cut_video'), patch.object(prep, 'video_duration', return_value=8), \
+                 patch.object(prep, 'prepare_audio', return_value=root / 'audio.wav'), \
+                 patch.object(prep, 'remove_processed_audio'):
                 count, parts = prep.preprocess_video(FakeAPI, video, root / 'state', output,
                                                      4, 4, 29, threading.Lock())
                 self.assertEqual((count, parts), (8, 4))
@@ -252,7 +254,7 @@ class SplitTests(unittest.TestCase):
             video.touch()
             api = SimpleNamespace(whisper_step=Mock(), mfa_step=Mock())
 
-            def transcribe(api, video, source_root, chunk_root, seconds, overlap):
+            def transcribe(api, video, source_root, chunk_root, seconds, overlap, audio_path=None):
                 self.assertEqual((seconds, overlap), (4, 1))
                 source = source_root / video.stem
                 source.mkdir(parents=True)
@@ -264,6 +266,8 @@ class SplitTests(unittest.TestCase):
                 return path
 
             with patch('lip_chunks.transcribe_windows', side_effect=transcribe), \
+                 patch.object(prep, 'prepare_audio', return_value=root / 'audio.wav'), \
+                 patch.object(prep, 'remove_processed_audio'), \
                  patch.object(prep, 'video_duration', return_value=8), \
                  patch.object(prep, 'process_part', side_effect=process):
                 count, parts = prep.preprocess_video(api, video, root / 'work', root / 'data.pkl',

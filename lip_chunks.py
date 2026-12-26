@@ -56,11 +56,12 @@ def merge_words(chunks):
     return [item[3] for item in sorted(result, key=lambda item: item[0])]
 
 
-def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap):
+def transcribe_windows(api, video, source_root, chunk_root, seconds, overlap, audio_path=None):
     """Reuse one Whisper model across windows; checkpoint each window on disk."""
     source = Path(source_root) / video.stem
     source.mkdir(parents=True, exist_ok=True)
-    alignment, wav = source / 'align.json', source / f'{video.stem}.wav'
+    alignment = source / 'align.json'
+    wav = Path(audio_path) if audio_path is not None else source / f'{video.stem}.wav'
     if alignment.exists() and wav.exists():
         return
     if not wav.exists():

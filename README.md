@@ -151,6 +151,22 @@ Use the word timestamps in the alignment JSON to divide a long video into smalle
 
 This workflow is available through the optional `--preprocess` mode. Without it, the original whole-video workflow remains available. The new mode is experimental and still needs an end-to-end GPU run.
 
+### Audio extraction and metadata
+
+The pipeline extracts one mono 16 kHz WAV per video for Whisper and MFA. It keeps the source video unchanged and never combines the audio files. In preprocessing mode the folders are under `preprocessed/`.
+
+```text
+preprocessed/
+├── audio/                 # Temporary per-video WAV files
+├── audio_metadata/        # Per-video JSON files, retained after alignment
+├── progress.csv
+└── video_id.zip
+```
+
+Each metadata JSON records `video_path`, `audio_path`, source size and modification time, and `status`. After Whisper and MFA finish, the generated WAV is removed and the status becomes `removed_after_alignment`. If either stage fails, the WAV and metadata are retained for a retry. Existing untracked WAV files are not overwritten. Previously created staging files are left alone.
+
+The small `has_audio_files(folder)` helper in `lip_audio.py` checks whether a folder contains WAV files. The pipeline also checks the individual video’s metadata and WAV before reusing a checkpoint.
+
 ### Optional overlapping transcription windows
 
 Set `--transcribe-chunk-seconds 60 --transcribe-overlap 2` to divide the source timeline into fixed 60-second windows before Whisper. Each window includes up to two seconds of context on each side. Whisper uses one loaded model across the windows and saves a checkpoint after each window.

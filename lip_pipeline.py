@@ -2,6 +2,7 @@
 import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
 from pathlib import Path
 import numpy as np
+from lip_audio import needs_alignment_audio, prepare_audio, remove_processed_audio
 
 __version__ = "2.2"
 
@@ -47,7 +48,7 @@ def kill():
         print('GPU cleanup warning:', exc)
 
 
-def whisper_step(videos, corpus_folder):
+def whisper_step(videos, corpus_folder, audio_paths=None):
     todo = [v for v in videos if not (corpus_folder / v.stem / "align.json").exists()]
     if not todo:
         return
@@ -57,8 +58,9 @@ def whisper_step(videos, corpus_folder):
     for video in todo:
         out = corpus_folder / video.stem
         out.mkdir(parents=True, exist_ok=True)
-        wav = out / f"{video.stem}.wav"
-        run("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", wav)
+        wav = audio_paths[video] if audio_paths and video in audio_paths else out / f"{video.stem}.wav"
+        if not (audio_paths and video in audio_paths):
+            run("ffmpeg", "-y", "-loglevel", "error", "-i", video, "-vn", "-ac", "1", "-ar", "16000", wav)
         result = model.transcribe(str(wav), language="en", word_timestamps=True,
                                   condition_on_previous_text=False)
         words = [{"word": w["word"].strip(), "start": round(float(w["start"]), 3),
@@ -74,7 +76,7 @@ def mfa(*args):
     run(mamba, "run", "-r", tools / "root", "-n", "mfa", "mfa", *args)
 
 
-def mfa_step(folders, corpus_folder):
+def mfa_step(folders, corpus_folder, audio_paths=None):
     todo = {}
     for js in [f / "align.json" for f in folders]:
         data = json.loads(js.read_text())
@@ -105,7 +107,8 @@ def mfa_step(folders, corpus_folder):
                 else:
                     g.append(i)
             (src / stem).mkdir(parents=True)
-            with wave.open(str(corpus_folder / stem / f"{stem}.wav"), "rb") as f:
+            wav = audio_paths[stem] if audio_paths and stem in audio_paths else corpus_folder / stem / f"{stem}.wav"
+            with wave.open(str(wav), "rb") as f:
                 sr = f.getframerate()
                 for n, g in enumerate(groups):
                     first = min(int(max(0, words[g[0]]["start"] - 0.2) * sr), f.getnframes())
@@ -328,8 +331,13 @@ class LipPipeline:
         for i in range(0, len(videos), self.batch_size):
             batch = videos[i:i + self.batch_size]
             print(f"--- Batch {i // self.batch_size + 1}: {len(batch)} videos ---")
-            whisper_step(batch, self.output)
-            mfa_step([self.output / v.stem for v in batch], self.output)
+            audio = {v: prepare_audio(v, self.output / 'audio', self.output / 'audio_metadata', v.stem)
+                     for v in batch if needs_alignment_audio(self.output / v.stem / 'align.json')}
+            whisper_step(batch, self.output, audio_paths=audio)
+            mfa_step([self.output / v.stem for v in batch], self.output,
+                     audio_paths={v.stem: path for v, path in audio.items()})
+            for video, path in audio.items():
+                remove_processed_audio(path, self.output / 'audio_metadata', video.stem)
             for video in batch:
                 folder = self.output / video.stem
                 try:
