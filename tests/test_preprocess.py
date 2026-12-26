@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pandas as pd
+import numpy as np
 
 import lip_preprocess as prep
 
@@ -164,7 +165,8 @@ class SplitTests(unittest.TestCase):
 
             def fake_process(api, source, root, destination, *args):
                 root.mkdir(parents=True)
-                pd.DataFrame([dict(video=source.name, word='hello')]).to_pickle(destination)
+                pd.DataFrame([dict(video=source.name, word='hello', start=0.1, end=0.5,
+                                   real_frames=2, frames=np.zeros((29, 96, 96), dtype=np.uint8))]).to_pickle(destination)
                 return 1, 1
 
             with patch.object(prep, 'preprocess_video', side_effect=fake_process):
@@ -173,6 +175,8 @@ class SplitTests(unittest.TestCase):
             self.assertTrue((output / 'video.zip').exists())
             self.assertTrue((output / '_combined_dataset_29f.zip').exists())
             self.assertTrue((output / 'progress.csv').exists())
+            self.assertTrue((output / 'dataset.csv').exists())
+            self.assertTrue((output / 'frames' / 'video' / 'word_000000.npy').exists())
             with patch.object(prep, 'preprocess_video', side_effect=AssertionError('should resume')):
                 self.assertEqual(prep.run_preprocessed(api, pipeline), 0)
             self.assertEqual(api.kill.call_count, 2)

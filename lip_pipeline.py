@@ -3,6 +3,7 @@ import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile,
 from pathlib import Path
 import numpy as np
 from lip_audio import needs_alignment_audio, prepare_audio, remove_processed_audio
+from lip_export import export_frames, legacy_fingerprint, write_dataset_csv
 
 __version__ = "2.2"
 
@@ -346,10 +347,16 @@ class LipPipeline:
                     if not (folder / "mouth.json").exists():
                         self.crop_step(folder)
                     self.build_table(folder)
+                    import pandas as pd
+                    data_path = folder / f'data_{self.frames}f.pkl'
+                    export_frames(pd.read_pickle(data_path), self.output, video.stem,
+                                  legacy_fingerprint(data_path, self.frames))
                 except Exception as e:
                     print(video.name, "failed:", e)
                 finally:
                     kill()
+            if (self.output / 'frames').is_dir():
+                write_dataset_csv(self.output)
 
 
 def main():

@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from lip_audio import prepare_audio, remove_processed_audio
+from lip_export import export_frames, frame_export_exists, write_dataset_csv
 
 
 def atomic_json(path, value):
@@ -397,9 +398,13 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
                                                            transcribe_chunk_seconds, transcribe_overlap)
                     summary = archive_video(root, data_path, destination, fingerprint, words,
                                             actual_parts, keep_work=keep_work)
+                if not frame_export_exists(output, video_id, fingerprint):
+                    export_frames(read_archived_table(destination), output, video_id, fingerprint)
                 words, actual_parts = summary['words'], summary['parts']
                 completed.append(destination)
                 tracker.record(video_id, 'complete', words, actual_parts, destination)
+                if len(completed) % log_every == 0:
+                    write_dataset_csv(output)
                 print(video.name, 'complete:', words, 'words')
             except Exception as exc:
                 failures += 1
@@ -409,6 +414,8 @@ def run_preprocessed(api, pipeline, parts=4, workers=4, log_every=3, combine=Tru
                 api.kill()
     finally:
         tracker.save()
+        if (output / 'frames').is_dir():
+            write_dataset_csv(output)
     if combine:
         import pandas as pd
         if completed:

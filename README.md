@@ -151,6 +151,43 @@ Use the word timestamps in the alignment JSON to divide a long video into smalle
 
 This workflow is available through the optional `--preprocess` mode. Without it, the original whole-video workflow remains available. The new mode is experimental and still needs an end-to-end GPU run.
 
+### Portable frame files and CSV
+
+The pipeline also writes `dataset.csv` beside the video ZIPs. Each row points to a NumPy file containing one word's lip frames. Paths are relative to the folder containing `dataset.csv`, so the dataset can be moved to Kaggle or another computer.
+
+```text
+preprocessed/
+├── dataset.csv
+├── frames/
+│   └── video_id/
+│       ├── word_000000.npy
+│       ├── word_000001.npy
+│       ├── index.csv
+│       └── manifest.json
+└── video_id.zip
+```
+
+The CSV columns are `frame_path`, `start`, `end`, `label`, `real_frames`, and `video_id`. Start and end are seconds on the original video timeline. No absolute machine paths are included in this CSV. The original pickle and ZIP outputs remain available. The separate NumPy files require additional storage.
+
+To export existing results without running the models again, run this after updating the repository. Point it to the folder containing the video ZIPs or the original per-video pickle folders.
+
+```python
+!python /content/lip_read/lip_export.py /content/drive/MyDrive/lip_dataset_chunked/preprocessed
+```
+
+Use `--frames` if the original data used a frame count other than 29. Copy `dataset.csv` and the `frames/` folder together to preserve the relative paths. For example, load one word with pandas and NumPy.
+
+```python
+from pathlib import Path
+import numpy as np
+import pandas as pd
+
+root = Path('/content/drive/MyDrive/lip_dataset_chunked/preprocessed')
+df = pd.read_csv(root / 'dataset.csv')
+frames = np.load(root / df.iloc[0]['frame_path'], allow_pickle=False)
+print(df.iloc[0]['label'], frames.shape)
+```
+
 ### Audio extraction and metadata
 
 The pipeline extracts one mono 16 kHz WAV per video for Whisper and MFA. It keeps the source video unchanged and never combines the audio files. In preprocessing mode the folders are under `preprocessed/`.
