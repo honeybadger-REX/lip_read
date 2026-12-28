@@ -3,6 +3,7 @@ import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile,
 from pathlib import Path
 import numpy as np
 from lip_audio import needs_alignment_audio, prepare_audio, remove_processed_audio
+from lip_drive import sync_video_to_drive, update_drive_dataset_csv
 from lip_export import export_frames, legacy_fingerprint, write_dataset_csv
 from lip_models import WhisperSession
 
@@ -179,7 +180,35 @@ def speaking_faces(tracks, scores):
     return best
 
 
-def talknet_step(folder, video, worker=None):
+def expand_word_frames(good, target_frames, min_frame, max_frame):
+    """Expand a short word symmetrically with real neighboring frame indices.
+
+    Keeps the word centered when enough real frames exist on both sides; borrows
+    from the opposite side near video boundaries. Returns (selected, core_start, core_end)
+    where core_start..core_end slice the word's own frames inside selected.
+    """
+    if not good or target_frames <= 0 or len(good) >= target_frames:
+        return list(good), 0, len(good)
+    deficit = target_frames - len(good)
+    first, last = good[0], good[-1]
+    avail_left = max(0, first - min_frame)
+    avail_right = max(0, max_frame - last)
+    take_left = min(avail_left, deficit // 2)
+    take_right = min(avail_right, deficit - take_left)
+    remaining = deficit - take_left - take_right
+    if remaining > 0:
+        extra_left = min(avail_left - take_left, remaining)
+        take_left += extra_left
+        remaining -= extra_left
+    if remaining > 0:
+        extra_right = min(avail_right - take_right, remaining)
+        take_right += extra_right
+    left_frames = list(range(first - take_left, first))
+    right_frames = list(range(last + 1, last + 1 + take_right))
+    return left_frames + list(good) + right_frames, len(left_frames), len(left_frames) + len(good)
+
+
+def talknet_step(folder, video, worker=None, target_frames=29):
     import cv2
     import numpy as np
 
@@ -198,6 +227,10 @@ def talknet_step(folder, video, worker=None):
         tracks = pickle.loads((work / "pywork" / "tracks.pckl").read_bytes())
         scores = pickle.loads((work / "pywork" / "scores.pckl").read_bytes())
         faces = speaking_faces(tracks, scores)
+        pyframes_dir = work / "pyframes"
+        pyframe_files = sorted(pyframes_dir.glob("*.jpg"))
+        min_frame = 0
+        max_frame = (int(pyframe_files[-1].stem) - 1) if pyframe_files else -1
 
         with zipfile.ZipFile(folder / "faces.npz", "w", zipfile.ZIP_DEFLATED) as npz:
             for word in words:
@@ -205,23 +238,53 @@ def talknet_step(folder, video, worker=None):
                 end = word.get("mfa_end", word["end"])
                 wanted = range(int(start * 25), int(end * 25) + 1)
                 good = [f for f in wanted if f in faces]
-                if not good or len(good) / len(wanted) < MIN_VISIBLE:
+                if not wanted or not good or len(good) / len(wanted) < MIN_VISIBLE:
                     removed.append(word)
                     continue
+                if max_frame >= min_frame and len(good) < target_frames:
+                    selected, core_start, core_end = expand_word_frames(
+                        good, target_frames, min_frame, max_frame
+                    )
+                else:
+                    selected, core_start, core_end = good, 0, len(good)
                 crops = []
-                for frame in good:
-                    img = cv2.imread(str(work / "pyframes" / f"{frame + 1:06d}.jpg"),
-                                     cv2.IMREAD_GRAYSCALE)
-                    _, x, y, half = faces[frame]
+                valid_frames = []
+                for frame in selected:
+                    frame_path = pyframes_dir / f"{frame + 1:06d}.jpg"
+                    img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+                    if img is None:
+                        continue
+                    if frame in faces:
+                        box = faces[frame]
+                    else:
+                        nearest = good[0] if frame < good[0] else good[-1]
+                        box = faces[nearest]
+                    _, x, y, half = box
                     half = int(half * 1.3)
                     img = np.pad(img, half, constant_values=110)
                     x0, y0 = max(0, int(x)), max(0, int(y))
                     crops.append(cv2.resize(img[y0:y0 + 2 * half, x0:x0 + 2 * half], (224, 224)))
+                    valid_frames.append(frame)
+                if not crops:
+                    removed.append(word)
+                    continue
+                # Recompute core slice in case any boundary pyframe image was unreadable.
+                core_set = set(good)
+                core_positions = [i for i, f in enumerate(valid_frames) if f in core_set]
+                core_start = core_positions[0] if core_positions else 0
+                core_end = (core_positions[-1] + 1) if core_positions else len(valid_frames)
                 clip = f"word_{len(kept):05d}"
                 buffer = io.BytesIO()
                 np.save(buffer, np.stack(crops))
                 npz.writestr(f"{clip}.npy", buffer.getvalue())
-                kept.append({**word, "frames": good, "clip": clip})
+                kept.append({
+                    **word,
+                    "frames": valid_frames,
+                    "core_start": core_start,
+                    "core_end": core_end,
+                    "core_frames": len(core_positions),
+                    "clip": clip,
+                })
 
     for name, content in (("align_clean.json", kept), ("removed.json", removed)):
         (folder / name).write_text(json.dumps({"video": video.name, "words": content}, indent=2))
@@ -241,14 +304,28 @@ def lip_points(detector, mp, frame):
     return cx, cy, np.linalg.norm(p[0] - p[1])
 
 
-def crop_word(frames, points):
-    """One box size for the whole word; the box centre is smoothed to stop jitter."""
+def crop_word(frames, points, core_slice=None):
+    """One box size for the whole word; the box centre is smoothed to stop jitter.
+
+    When core_slice=(start, end) is provided, visibility and box size are checked
+    on the word's own frames so added neighboring context frames never drop a word.
+    """
     import cv2
     good = [i for i, p in enumerate(points) if p is not None]
-    if len(good) < 0.8 * len(frames):
-        return None, None
+    if core_slice is not None:
+        c0, c1 = core_slice
+        core_total = max(0, c1 - c0)
+        core_good = [i for i in good if c0 <= i < c1]
+        if core_total == 0 or len(core_good) < MIN_VISIBLE * core_total:
+            return None, None
+        size_indices = core_good
+    else:
+        if len(good) < MIN_VISIBLE * len(frames):
+            return None, None
+        size_indices = good
     values = np.array([points[i] for i in good])
-    side = max(2, int(np.median(values[:, 2]) * SCALE))
+    side_values = np.array([points[i] for i in size_indices])
+    side = max(2, int(np.median(side_values[:, 2]) * SCALE))
     xs, ys = [np.interp(np.arange(len(frames)), good, values[:, c]) for c in (0, 1)]
     xs, ys = [np.convolve(np.pad(v, 2, mode="edge"), np.ones(5) / 5, mode="valid")
               for v in (xs, ys)]
@@ -263,20 +340,37 @@ def crop_word(frames, points):
 
 
 def fit_frames(clip, n):
-    """Exactly n frames: trim from the middle if longer, pad with black at the end if shorter."""
-    real = min(len(clip), n)
-    start = (len(clip) - real) // 2
+    """Return exactly n frames and the count of real (non-padded) frames.
+
+    - Over n frames: sample n frames evenly across the whole clip (start and end kept).
+    - Under n frames: center the clip and pad evenly on both sides (fallback only when
+      not enough real neighboring frames were available around the word).
+    - Exactly n frames: return as-is.
+    """
+    total = len(clip)
+    if total == 0:
+        return np.zeros((n, *clip.shape[1:]), dtype=np.uint8), 0
+    if total > n:
+        if n == 1:
+            indices = np.array([total // 2], dtype=int)
+        else:
+            indices = np.round(np.linspace(0, total - 1, n)).astype(int)
+        return clip[indices].astype(np.uint8), n
+    if total == n:
+        return clip.astype(np.uint8), n
+    pad_left = (n - total) // 2
     out = np.zeros((n, *clip.shape[1:]), dtype=np.uint8)
-    out[:real] = clip[start:start + real]
-    return out, real
+    out[pad_left:pad_left + total] = clip
+    return out, total
 
 
 class LipPipeline:
-    def __init__(self, input_folder, output_folder, frames_per_word=29, batch_size=10):
+    def __init__(self, input_folder, output_folder, frames_per_word=29, batch_size=10, drive_dir=None):
         self.input = Path(input_folder)
         self.output = Path(output_folder)
         self.frames = frames_per_word
         self.batch_size = batch_size
+        self.drive_dir = Path(drive_dir) if drive_dir else None
 
     def find_videos(self, allow_duplicate_stems=False):
         if not self.input.is_dir():
@@ -308,7 +402,10 @@ class LipPipeline:
                     if index not in landmark_cache:
                         landmark_cache[index] = lip_points(detector, mp, frame)
                     points.append(landmark_cache[index])
-                crops, _ = crop_word(frames, points)
+                core_slice = None
+                if "core_start" in word and "core_end" in word:
+                    core_slice = (word["core_start"], word["core_end"])
+                crops, _ = crop_word(frames, points, core_slice=core_slice)
                 if crops is None:
                     continue
                 buffer = io.BytesIO()
@@ -339,7 +436,8 @@ class LipPipeline:
         print(f"{folder.name}: {len(table)} words saved")
 
     def run(self):
-        ensure_drive_mounted(self.input, self.output)
+        check_paths = [self.input, self.output] + ([self.drive_dir] if self.drive_dir else [])
+        ensure_drive_mounted(*check_paths)
         self.output.mkdir(parents=True, exist_ok=True)
         videos = [v for v in self.find_videos()
                   if not (self.output / v.stem / f"data_{self.frames}f.pkl").exists()]
@@ -363,7 +461,7 @@ class LipPipeline:
                 folder = self.output / video.stem
                 try:
                     if not (folder / "align_clean.json").exists():
-                        talknet_step(folder, video)
+                        talknet_step(folder, video, target_frames=self.frames)
                     if not (folder / "mouth.json").exists():
                         self.crop_step(folder)
                     self.build_table(folder)
@@ -371,12 +469,15 @@ class LipPipeline:
                     data_path = folder / f'data_{self.frames}f.pkl'
                     export_frames(pd.read_pickle(data_path), self.output, video.stem,
                                   legacy_fingerprint(data_path, self.frames))
+                    # Only write dataset CSV / sync to Drive after all steps for this video succeed.
+                    if self.drive_dir is not None:
+                        sync_video_to_drive(self.output, self.drive_dir, video.stem)
+                        update_drive_dataset_csv(self.drive_dir)
+                    write_dataset_csv(self.output)
                 except Exception as e:
                     print(video.name, "failed:", e)
                 finally:
                     kill()
-            if (self.output / 'frames').is_dir():
-                write_dataset_csv(self.output)
 
 
 def main():
@@ -408,6 +509,8 @@ def main():
     parser.add_argument('--video-frames-once', action='store_true',
                         help='run TalkNet once on the whole video, then assign words to timestamp parts')
     parser.add_argument('--queue-depth', type=int, default=2, help='maximum queued batches in async mode')
+    parser.add_argument('--drive-dir', default=None,
+                        help='destination folder for completed videos (Google Drive mount in Colab, or /kaggle/working/... in Kaggle); synced after processing finishes')
     args = parser.parse_args()
     if min(args.frames, args.batch, args.parts, args.workers, args.log_every) < 1:
         parser.error("frames, batch, parts, workers and log-every must be positive")
@@ -424,7 +527,7 @@ def main():
     if not args.preprocess and (args.reuse_models or args.async_stages or args.video_frames_once or args.asr_backend != 'openai'
                                 or args.output_style != 'large' or args.mfa_batch_size != 4):
         parser.error('fast pipeline options require --preprocess')
-    pipeline = LipPipeline(args.input, args.output, args.frames, args.batch)
+    pipeline = LipPipeline(args.input, args.output, args.frames, args.batch, drive_dir=args.drive_dir)
     if args.preprocess:
         from lip_preprocess import run_preprocessed
         failures = run_preprocessed(sys.modules[__name__], pipeline, parts=args.parts,
@@ -435,7 +538,7 @@ def main():
                                     asr_backend=args.asr_backend, asr_batch_size=args.asr_batch_size,
                                     mfa_batch_size=args.mfa_batch_size, output_style=args.output_style,
                                     async_stages=args.async_stages, queue_depth=args.queue_depth,
-                                    video_frames_once=args.video_frames_once)
+                                    video_frames_once=args.video_frames_once, drive_dir=args.drive_dir)
         if failures:
             raise SystemExit(1)
     else:

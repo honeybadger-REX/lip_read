@@ -9,6 +9,7 @@ import threading
 import time
 
 from lip_audio import prepare_audio, remove_processed_audio
+from lip_drive import is_video_done_in_drive, sync_video_to_drive, update_drive_dataset_csv
 from lip_export import export_frames, frame_export_exists, write_dataset_csv
 from lip_models import TalkNetWorker, WhisperSession
 import lip_preprocess as prep
@@ -17,6 +18,11 @@ import lip_preprocess as prep
 def in_colab():
     return bool(os.environ.get('COLAB_RELEASE_TAG') or os.environ.get('COLAB_GPU')
                 or Path('/content/drive/MyDrive').is_dir())
+
+
+def in_kaggle():
+    return bool(os.environ.get('KAGGLE_KERNEL_RUN_TYPE') or os.environ.get('KAGGLE_URL_BASE')
+                or Path('/kaggle/working').is_dir())
 
 
 def prepare_batch_audio(jobs, output, options):
@@ -138,23 +144,28 @@ def finish_video(job, api, output, options, gpu_lock, session, talknet):
 def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, keep_work=False,
                  transcribe_chunk_seconds=0, transcribe_overlap=2, reuse_models=False,
                  asr_backend='openai', asr_batch_size=1, mfa_batch_size=4,
-                 output_style='large', async_stages=False, queue_depth=2, video_frames_once=False):
+                 output_style='large', async_stages=False, queue_depth=2, video_frames_once=False,
+                 drive_dir=None):
     if min(parts, workers, log_every, asr_batch_size, mfa_batch_size, queue_depth) < 1:
         raise ValueError('Worker, batch, queue and logging sizes must be positive')
     if asr_backend not in ('openai', 'faster-whisper') or output_style not in ('small', 'large'):
         raise ValueError('Invalid backend or output style')
     if asr_batch_size > 1 and asr_backend != 'faster-whisper':
         raise ValueError('ASR batching requires --asr-backend faster-whisper')
-    if async_stages and in_colab():
-        raise ValueError('--async-stages is for local VS Code runs. Omit it in Colab.')
+    if async_stages and (in_colab() or in_kaggle()):
+        raise ValueError('--async-stages is for local VS Code runs. Omit it in Colab or Kaggle.')
     options = dict(parts=parts, workers=workers, frames=pipeline.frames, seconds=transcribe_chunk_seconds,
                    overlap=transcribe_overlap, style=output_style, keep_work=keep_work,
                    video_frames_once=video_frames_once,
                    asr_config=(dict(backend=asr_backend, batch_size=asr_batch_size)
                                if asr_backend != 'openai' else None))
     output = pipeline.output / 'preprocessed'
-    api.ensure_drive_mounted(pipeline.input, pipeline.output)
+    drive_output = (Path(drive_dir) / 'preprocessed') if drive_dir else None
+    mount_paths = [pipeline.input, pipeline.output] + ([drive_dir] if drive_dir else [])
+    api.ensure_drive_mounted(*mount_paths)
     output.mkdir(parents=True, exist_ok=True)
+    if drive_output is not None:
+        drive_output.mkdir(parents=True, exist_ok=True)
     videos = pipeline.find_videos(allow_duplicate_stems=True)
     keys = prep.video_keys(videos, pipeline.input)
     jobs = []
@@ -169,14 +180,18 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
             data = legacy
         fingerprint = prep.source_fingerprint(video, parts, pipeline.frames, transcribe_chunk_seconds,
                                               transcribe_overlap, options['asr_config'], video_frames_once)
-        ready = (output / f'{video_id}.zip').exists() or (output / '.completed' / f'{video_id}.json').exists()
+        local_ready = (output / f'{video_id}.zip').exists() or (output / '.completed' / f'{video_id}.json').exists()
+        drive_ready = (drive_output is not None
+                       and is_video_done_in_drive(drive_output, video_id, fingerprint, output_style))
+        ready = local_ready or drive_ready
         jobs.append(dict(video=video.resolve(), id=video_id, root=root, data=data,
-                         fingerprint=fingerprint, ready=ready))
+                         fingerprint=fingerprint, ready=ready, drive_ready=drive_ready))
     if combine and output_style == 'large' and any(j['id'] == f'_combined_dataset_{pipeline.frames}f' for j in jobs):
         raise ValueError('A video ID conflicts with the combined dataset archive')
     tracker = prep.ProgressTracker(output / 'progress.csv', log_every)
+    drive_tracker = prep.ProgressTracker(drive_output / 'progress.csv', 1) if drive_output is not None else None
     gpu_lock = threading.Lock()
-    completed, failures = [], 0
+    completed, failures, succeeded_count = [], 0, 0
     session = talknet = None
     try:
         if any(not j['ready'] for j in jobs):
@@ -196,15 +211,41 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         batches = [jobs[i:i + mfa_batch_size] for i in range(0, len(jobs), mfa_batch_size)]
 
         def finish(batch):
-            nonlocal failures
+            nonlocal failures, succeeded_count
             for job in batch:
                 try:
                     if job.get('error'):
                         raise RuntimeError(job['error'])
                     start = time.perf_counter()
+                    if job.get('drive_ready'):
+                        info_path = drive_output / '.completed' / f"{job['id']}.json"
+                        if info_path.is_file():
+                            info = json.loads(info_path.read_text(encoding='utf-8'))
+                            words, count = info['words'], info['parts']
+                        else:
+                            info = prep.read_archive_summary(drive_output / f"{job['id']}.zip", job['fingerprint'])
+                            words, count = info['words'], info['parts']
+                        archive = (drive_output / f"{job['id']}.zip") if output_style == 'large' else None
+                        if archive and archive.is_file():
+                            completed.append(archive)
+                        succeeded_count += 1
+                        print(job['video'].name, 'already complete on Drive; skipping')
+                        continue
                     words, count, archive = finish_video(job, api, output, options, gpu_lock, session, talknet)
+                    # Add video to Google Drive right after ALL processing for this video finishes.
+                    if drive_output is not None:
+                        completion_meta = (dict(fingerprint=job['fingerprint'], words=words, parts=count)
+                                           if output_style == 'small' else None)
+                        sync_video_to_drive(output, drive_output, job['id'],
+                                            archive_path=archive if output_style == 'large' else None,
+                                            completion_meta=completion_meta)
+                        update_drive_dataset_csv(drive_output)
+                        drive_tracker.record(job['id'], 'complete', words, count,
+                                             (drive_output / archive.name) if archive else (drive_output / 'dataset.csv'))
                     if archive:
                         completed.append(archive)
+                    succeeded_count += 1
+                    # Record video info only AFTER processing (and Drive sync) completed.
                     tracker.record(job['id'], 'complete', words, count, archive or output / 'dataset.csv')
                     print(job['video'].name, 'complete:', words, 'words in', round(time.perf_counter()-start, 2), 's')
                     if tracker.pending == 0 and (output / 'frames').is_dir():
@@ -240,9 +281,15 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
             talknet.close()
         if session:
             session.close()
-        tracker.save()
-        if (output / 'frames').is_dir():
-            write_dataset_csv(output)
+        if succeeded_count > 0:
+            tracker.save()
+            if (output / 'frames').is_dir():
+                write_dataset_csv(output)
+            if drive_output is not None:
+                drive_tracker.save()
+                update_drive_dataset_csv(drive_output)
+        elif tracker.pending > 0:
+            tracker.save()
     if combine and output_style == 'large' and completed:
         import pandas as pd
         import tempfile
@@ -252,5 +299,7 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
             prep.save_dataframe(path, merged)
             prep.write_zip(output / f'_combined_dataset_{pipeline.frames}f.zip', [(path.name, path)])
     print('Progress log:', output / 'progress.csv')
+    if drive_output is not None:
+        print('Drive dataset:', drive_output / 'dataset.csv')
     print('Videos failed:', failures)
     return failures

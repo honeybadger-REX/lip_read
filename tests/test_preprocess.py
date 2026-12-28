@@ -90,7 +90,7 @@ class SplitTests(unittest.TestCase):
                 pass
 
             @staticmethod
-            def talknet_step(*args):
+            def talknet_step(*args, **kwargs):
                 pass
 
         with tempfile.TemporaryDirectory() as tmp:

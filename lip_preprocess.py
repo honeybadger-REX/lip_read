@@ -38,7 +38,7 @@ def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcr
     video = Path(video).resolve()
     stat = video.stat()
     fingerprint = dict(source=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
-                       parts=parts, frames=frames, format_version=1)
+                       parts=parts, frames=frames, format_version=2)
     if transcribe_chunk_seconds:
         fingerprint['transcription'] = dict(chunk_seconds=transcribe_chunk_seconds,
                                             overlap=transcribe_overlap)
@@ -276,9 +276,9 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
         # Serialize GPU-heavy TalkNet runs. Other part work can run concurrently.
         with gpu_lock:
             if talknet_worker is None:
-                api.talknet_step(folder, clip)
+                api.talknet_step(folder, clip, target_frames=frames)
             else:
-                api.talknet_step(folder, clip, worker=talknet_worker)
+                api.talknet_step(folder, clip, worker=talknet_worker, target_frames=frames)
         pipeline.crop_step(folder)
         pipeline.build_table(folder)
         table = pd.read_pickle(folder / f'data_{frames}f.pkl')
