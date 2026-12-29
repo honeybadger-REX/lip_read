@@ -185,6 +185,11 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         drive_output.mkdir(parents=True, exist_ok=True)
     videos = pipeline.find_videos(allow_duplicate_stems=True)
     keys = prep.video_keys(videos, pipeline.input)
+    # Skip every video that already has a completion marker; delete the marker to redo one.
+    done = {p.stem for p in (output / '.completed').glob('*.json')}
+    total = len(videos)
+    videos = [v for v in videos if keys[v] not in done]
+    print(f'Skipping {total - len(videos)} completed, processing {len(videos)}')
     jobs = []
     for video in videos:
         video_id = keys[video]

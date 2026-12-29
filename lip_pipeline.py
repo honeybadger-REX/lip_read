@@ -233,8 +233,10 @@ def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"
     with tempfile.TemporaryDirectory() as tmp:
         shutil.copy(video, Path(tmp) / f"clip{video.suffix}")
         if worker is None:
+            # TalkNet's old weight files need the pre-PyTorch 2.6 loading behaviour.
+            env = {**os.environ, "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1"}
             subprocess.run([sys.executable, "demoTalkNet.py", "--videoName", "clip",
-                            "--videoFolder", tmp], cwd=repo, check=True)
+                            "--videoFolder", tmp], cwd=repo, env=env, check=True)
         else:
             worker.run(tmp)
         work = Path(tmp) / "clip"

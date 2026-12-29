@@ -1,6 +1,7 @@
 """Optional reusable model sessions for the experimental fast pipeline."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -71,6 +72,7 @@ class TalkNetWorker:
             script = Path(__file__).with_name('lip_talknet_worker.py').resolve()
             self.process = subprocess.Popen([sys.executable, '-u', str(script), str(self.repo)],
                                             cwd=self.repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            env={**os.environ, 'TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD': '1'},
                                             text=True, encoding='utf-8')
         proc = self.process
         try:
