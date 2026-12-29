@@ -9,7 +9,7 @@ import threading
 import time
 
 from lip_audio import prepare_audio, remove_processed_audio
-from lip_drive import DriveCsvWriter, is_video_done_in_drive, sync_video_to_drive, update_drive_dataset_csv
+from lip_drive import is_video_done_in_drive, sync_video_to_drive, update_drive_dataset_csv
 from lip_export import export_frames, frame_export_exists, write_dataset_csv
 from lip_models import TalkNetWorker, WhisperSession
 import lip_preprocess as prep
@@ -43,19 +43,16 @@ def prepare_batch_audio(jobs, output, options):
 
 def align_batch(jobs, api, output, options, session, gpu_lock):
     aligned = []
-    todo = [j for j in jobs if not j.get('error') and j.get('audio')]
-    if todo:
-        from contextlib import nullcontext
-        # Keep Whisper on GPU for the entire batch instead of offloading after every video.
-        ctx = session.use() if (session is not None and hasattr(session, 'use')) else nullcontext()
-        with gpu_lock, ctx:
-            for job in todo:
-                try:
-                    prep.transcribe_video(api, job['video'], job['root'], job['audio'],
-                                          options['seconds'], options['overlap'], session)
-                    aligned.append(job)
-                except Exception as exc:
-                    job['error'] = str(exc)
+    for job in jobs:
+        if job.get('error') or not job.get('audio'):
+            continue
+        try:
+            with gpu_lock:
+                prep.transcribe_video(api, job['video'], job['root'], job['audio'],
+                                      options['seconds'], options['overlap'], session)
+            aligned.append(job)
+        except Exception as exc:
+            job['error'] = str(exc)
     if not aligned:
         return jobs
 
@@ -211,45 +208,9 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         raise ValueError('A video ID conflicts with the combined dataset archive')
     tracker = prep.ProgressTracker(output / 'progress.csv', log_every)
     drive_tracker = prep.ProgressTracker(drive_output / 'progress.csv', 1) if drive_output is not None else None
-    drive_csv = DriveCsvWriter(drive_output) if drive_output is not None else None
-    drive_pool = ThreadPoolExecutor(max_workers=1) if drive_output is not None else None
-    pending_drive = []
     gpu_lock = threading.Lock()
     completed, failures, succeeded_count = [], 0, 0
     session = talknet = None
-
-    def drain_drive(wait_all=False):
-        nonlocal failures, succeeded_count
-        still_running = []
-        for item in pending_drive:
-            job, words, count, archive, start, fut = item
-            if not wait_all and not fut.done():
-                still_running.append(item)
-                continue
-            try:
-                fut.result()
-                if archive:
-                    completed.append(archive)
-                succeeded_count += 1
-                tracker.record(job['id'], 'complete', words, count, archive or output / 'dataset.csv')
-                print(job['video'].name, 'complete & synced:', words, 'words in', round(time.perf_counter()-start, 2), 's')
-                if tracker.pending == 0 and (output / 'frames').is_dir():
-                    write_dataset_csv(output)
-            except Exception as exc:
-                failures += 1
-                tracker.record(job['id'], 'failed', error=exc)
-                print(job['video'].name, 'Drive sync failed:', exc)
-        pending_drive[:] = still_running
-
-    def _sync_one(job, words, count, archive):
-        completion_meta = (dict(fingerprint=job['fingerprint'], words=words, parts=count)
-                           if output_style == 'small' else None)
-        sync_video_to_drive(output, drive_output, job['id'],
-                            archive_path=archive if output_style == 'large' else None,
-                            completion_meta=completion_meta)
-        drive_csv.append_video(output, job['id'])
-        drive_tracker.record(job['id'], 'complete', words, count,
-                             (drive_output / archive.name) if archive else (drive_output / 'dataset.csv'))
     try:
         if any(not j['ready'] for j in jobs):
             import importlib.util
@@ -289,17 +250,20 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                         print(job['video'].name, 'already complete on Drive; skipping')
                         continue
                     words, count, archive = finish_video(job, api, output, options, gpu_lock, session, talknet)
-                    # Add video to Google Drive right after ALL processing for this video finishes
-                    # (runs on a single background worker so the GPU moves straight to the next video).
+                    # Add video to Google Drive right after ALL processing for this video finishes.
                     if drive_output is not None:
-                        drain_drive(wait_all=False)
-                        fut = drive_pool.submit(_sync_one, job, words, count, archive)
-                        pending_drive.append((job, words, count, archive, start, fut))
-                        continue
+                        completion_meta = (dict(fingerprint=job['fingerprint'], words=words, parts=count)
+                                           if output_style == 'small' else None)
+                        sync_video_to_drive(output, drive_output, job['id'],
+                                            archive_path=archive if output_style == 'large' else None,
+                                            completion_meta=completion_meta)
+                        update_drive_dataset_csv(drive_output)
+                        drive_tracker.record(job['id'], 'complete', words, count,
+                                             (drive_output / archive.name) if archive else (drive_output / 'dataset.csv'))
                     if archive:
                         completed.append(archive)
                     succeeded_count += 1
-                    # Record video info only AFTER processing completed.
+                    # Record video info only AFTER processing (and Drive sync) completed.
                     tracker.record(job['id'], 'complete', words, count, archive or output / 'dataset.csv')
                     print(job['video'].name, 'complete:', words, 'words in', round(time.perf_counter()-start, 2), 's')
                     if tracker.pending == 0 and (output / 'frames').is_dir():
@@ -331,9 +295,6 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                 finish(align_batch(prepare_batch_audio(batch, output, options), api, output,
                                    options, session, gpu_lock))
     finally:
-        if drive_pool is not None:
-            drain_drive(wait_all=True)
-            drive_pool.shutdown(wait=True)
         if talknet:
             talknet.close()
         if session:
@@ -344,6 +305,7 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                 write_dataset_csv(output)
             if drive_output is not None:
                 drive_tracker.save()
+                update_drive_dataset_csv(drive_output)
         elif tracker.pending > 0:
             tracker.save()
     if combine and output_style == 'large' and completed:

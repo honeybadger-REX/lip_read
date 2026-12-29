@@ -11,7 +11,6 @@ class WhisperSession:
         self.backend, self.batch_size, self.reuse = backend, batch_size, reuse
         self.cache_dir = cache_dir
         self.model = None
-        self._depth = 0
 
     def _load(self):
         if self.backend == 'openai':
@@ -26,27 +25,23 @@ class WhisperSession:
 
     @contextmanager
     def use(self):
-        if self._depth == 0:
-            if self.model is None:
-                self.model = self._load()
-            elif self.reuse:
-                if self.backend == 'openai':
-                    self.model.to('cuda')
-                else:
-                    self.model.model.load_model(keep_cache=True)
-        self._depth += 1
+        if self.model is None:
+            self.model = self._load()
+        elif self.reuse:
+            if self.backend == 'openai':
+                self.model.to('cuda')
+            else:
+                self.model.model.load_model(keep_cache=True)
         try:
             yield self
         finally:
-            self._depth -= 1
-            if self._depth == 0:
-                if self.reuse:
-                    if self.backend == 'openai':
-                        self.model.to('cpu')
-                    else:
-                        self.model.model.unload_model(to_cpu=True)
+            if self.reuse:
+                if self.backend == 'openai':
+                    self.model.to('cpu')
                 else:
-                    self.model = None
+                    self.model.model.unload_model(to_cpu=True)
+            else:
+                self.model = None
 
     def transcribe(self, path):
         if self.backend == 'openai':
