@@ -380,7 +380,6 @@ When `--drive-dir` is set, `<drive-dir>/preprocessed/` contains **only** complet
 |---|---|---|
 | `input` | required | Folder containing `.mp4`/`.mkv`/`.webm`/`.mov` videos |
 | `output` | required | Local working & output folder |
-| `--skip-completed` | off | Skip videos that already have a complete verified export in output or `--drive-dir` even if speed flags or file timestamps changed |
 | `--drive-dir` | `None` | Destination folder for completed videos (Google Drive mount in Colab, or `/kaggle/working/...` in Kaggle); synced atomically after finishing |
 | `--crop-mode` | `mouth` | `mouth` = 96×96 lip crop (TalkNet + MediaPipe); `face` = 224×224 speaking face crop (skips MediaPipe); `full` = uncropped grayscale frames (skips MediaPipe) |
 | `--frames` | `29` | Target frames per word |

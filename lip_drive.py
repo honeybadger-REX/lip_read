@@ -43,21 +43,19 @@ def _write_json_atomic(path, value):
             os.unlink(name)
 
 
-def is_video_done_in_drive(drive_output, video_id, fingerprint, output_style='small',
-                           allow_any_signature=False):
-    """Return True when Drive already holds a complete export for video_id."""
+def is_video_done_in_drive(drive_output, video_id, fingerprint, output_style='small'):
+    """Return True when Drive already holds a complete, matching export for video_id."""
     _check_id(video_id)
     drive_output = Path(drive_output)
-    if not frame_export_exists(drive_output, video_id, fingerprint,
-                               allow_any_signature=allow_any_signature):
+    if not frame_export_exists(drive_output, video_id, fingerprint):
         return False
     if output_style == 'large':
         return (drive_output / f'{video_id}.zip').is_file()
     done = drive_output / '.completed' / f'{video_id}.json'
     if not done.is_file():
-        return allow_any_signature
+        return False
     info = json.loads(done.read_text(encoding='utf-8'))
-    if not allow_any_signature and info.get('fingerprint') != fingerprint:
+    if info.get('fingerprint') != fingerprint:
         raise ValueError(f'Drive completion metadata mismatch for {video_id}. Choose a new folder.')
     return True
 

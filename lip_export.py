@@ -32,7 +32,7 @@ def legacy_fingerprint(path, frames, crop_mode='mouth'):
     return fp
 
 
-def frame_export_exists(output, video_id, fingerprint, allow_any_signature=False):
+def frame_export_exists(output, video_id, fingerprint):
     _check_id(video_id)
     folder = Path(output) / 'frames' / video_id
     if not folder.exists():
@@ -42,7 +42,7 @@ def frame_export_exists(output, video_id, fingerprint, allow_any_signature=False
     if not manifest.is_file() or not index.is_file():
         raise ValueError(f'Incomplete frame export: {folder}. Choose a new output folder.')
     info = json.loads(manifest.read_text(encoding='utf-8'))
-    if not allow_any_signature and info['signature'] != _signature(fingerprint):
+    if info['signature'] != _signature(fingerprint):
         raise ValueError('Frame export settings changed. Choose a different output folder.')
     with index.open(newline='', encoding='utf-8') as f:
         rows = list(csv.DictReader(f))

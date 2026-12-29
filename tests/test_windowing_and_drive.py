@@ -280,47 +280,6 @@ class PerformanceOptimizationTests(unittest.TestCase):
                 rows = list(csv.DictReader(f))
             self.assertEqual([(r['video_id'], r['label']) for r in rows], [('v1', 'hello'), ('v2', 'world')])
 
-    def test_skip_completed_ignores_fingerprint_mismatch_on_drive(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            v_done = base / 'done.mp4'
-            v_new = base / 'new.mp4'
-            v_done.write_bytes(b'done')
-            v_new.write_bytes(b'new')
-            drive = base / 'drive'
-            drive_out = drive / 'preprocessed'
-            # Simulate an older export with a totally different fingerprint/signature.
-            old_fp = dict(source='/old/path/done.mp4', frames=29, parts=4, format_version=1)
-            old_table = pd.DataFrame([dict(word='hi', start=0.0, end=0.5, real_frames=29,
-                                           frames=np.zeros((29, 224, 224), dtype=np.uint8))])
-            export_frames(old_table, drive_out, 'done', old_fp, expected_shape=(224, 224))
-            (drive_out / '.completed').mkdir(parents=True, exist_ok=True)
-            (drive_out / '.completed' / 'done.json').write_text(
-                json.dumps(dict(fingerprint=old_fp, words=1, parts=4)), encoding='utf-8')
-
-            api = SimpleNamespace(run=Mock(), setup_talknet=Mock(), kill=Mock(),
-                                  ensure_drive_mounted=Mock(), model_path=v_new, MODEL_URL='unused')
-            pipeline = SimpleNamespace(input=base, output=base / 'local', frames=29,
-                                       find_videos=lambda **kw: [v_done, v_new])
-            called = []
-
-            def fake_process(api, video, work, data, *args, **kwargs):
-                called.append(video.name)
-                work.mkdir(parents=True, exist_ok=True)
-                pd.DataFrame([dict(word='yo', start=0.1, end=0.4, real_frames=29,
-                                   frames=np.zeros((29, 224, 224), dtype=np.uint8))]).to_pickle(data)
-                return 1, 1
-
-            with patch('lip_run.prepare_batch_audio', side_effect=lambda jobs, *args: jobs), \
-                 patch.object(prep, 'preprocess_video', side_effect=fake_process):
-                failures = lip_run.run_pipeline(
-                    api, pipeline, output_style='small', drive_dir=drive,
-                    crop_mode='face', video_frames_once=True, parts=1, skip_completed=True
-                )
-            self.assertEqual(failures, 0)
-            self.assertEqual(called, ['new.mp4'])
-            self.assertTrue((drive_out / 'frames' / 'new' / 'word_000000.npy').is_file())
-
 
 if __name__ == '__main__':
     unittest.main()

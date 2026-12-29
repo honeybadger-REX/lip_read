@@ -86,15 +86,14 @@ def align_batch(jobs, api, output, options, session, gpu_lock):
     return jobs
 
 
-def _small_done(output, video_id, fingerprint, allow_any_signature=False):
+def _small_done(output, video_id, fingerprint):
     path = output / '.completed' / f'{video_id}.json'
     if not path.exists():
         return None
     info = json.loads(path.read_text(encoding='utf-8'))
-    if not allow_any_signature and info['fingerprint'] != fingerprint:
+    if info['fingerprint'] != fingerprint:
         raise ValueError('Input or settings changed. Choose a different output folder.')
-    if not frame_export_exists(output, video_id, fingerprint,
-                               allow_any_signature=allow_any_signature):
+    if not frame_export_exists(output, video_id, fingerprint):
         raise ValueError('Completed frame export is missing. Choose a different output folder.')
     return info
 
@@ -121,16 +120,12 @@ def _expected_frame_shape(crop_mode):
 def finish_video(job, api, output, options, gpu_lock, session, talknet):
     video, video_id, root, fingerprint = (job[k] for k in ('video', 'id', 'root', 'fingerprint'))
     crop_mode = options.get('crop_mode', 'mouth')
-    skip_completed = options.get('skip_completed', False)
     expected_shape = _expected_frame_shape(crop_mode)
     archive = output / f'{video_id}.zip'
     if options['style'] == 'small':
-        done = _small_done(output, video_id, fingerprint, allow_any_signature=skip_completed)
+        done = _small_done(output, video_id, fingerprint)
         if done:
             return done['words'], done['parts'], None
-        if skip_completed and frame_export_exists(output, video_id, fingerprint, allow_any_signature=True):
-            manifest = json.loads((output / 'frames' / video_id / 'manifest.json').read_text(encoding='utf-8'))
-            return manifest['rows'], 0, None
     elif not archive.exists() and (output / '.completed' / f'{video_id}.json').exists():
         raise ValueError('This video has small output. Choose a new folder for large output.')
     if archive.exists():
@@ -168,7 +163,7 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                  transcribe_chunk_seconds=0, transcribe_overlap=2, reuse_models=False,
                  asr_backend='openai', asr_batch_size=1, mfa_batch_size=4,
                  output_style='large', async_stages=False, queue_depth=2, video_frames_once=False,
-                 drive_dir=None, crop_mode='mouth', skip_completed=False):
+                 drive_dir=None, crop_mode='mouth'):
     if min(parts, workers, log_every, asr_batch_size, mfa_batch_size, queue_depth) < 1:
         raise ValueError('Worker, batch, queue and logging sizes must be positive')
     if asr_backend not in ('openai', 'faster-whisper') or output_style not in ('small', 'large'):
@@ -181,7 +176,7 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         raise ValueError('--async-stages is for local VS Code runs. Omit it in Colab or Kaggle.')
     options = dict(parts=parts, workers=workers, frames=pipeline.frames, seconds=transcribe_chunk_seconds,
                    overlap=transcribe_overlap, style=output_style, keep_work=keep_work,
-                   video_frames_once=video_frames_once, crop_mode=crop_mode, skip_completed=skip_completed,
+                   video_frames_once=video_frames_once, crop_mode=crop_mode,
                    asr_config=(dict(backend=asr_backend, batch_size=asr_batch_size)
                                if asr_backend != 'openai' else None))
     output = pipeline.output / 'preprocessed'
@@ -206,12 +201,9 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         fingerprint = prep.source_fingerprint(video, parts, pipeline.frames, transcribe_chunk_seconds,
                                               transcribe_overlap, options['asr_config'], video_frames_once,
                                               crop_mode=crop_mode)
-        local_ready = ((output / f'{video_id}.zip').exists()
-                       or (output / '.completed' / f'{video_id}.json').exists()
-                       or (skip_completed and (output / 'frames' / video_id / 'manifest.json').is_file()))
+        local_ready = (output / f'{video_id}.zip').exists() or (output / '.completed' / f'{video_id}.json').exists()
         drive_ready = (drive_output is not None
-                       and is_video_done_in_drive(drive_output, video_id, fingerprint, output_style,
-                                                  allow_any_signature=skip_completed))
+                       and is_video_done_in_drive(drive_output, video_id, fingerprint, output_style))
         ready = local_ready or drive_ready
         jobs.append(dict(video=video.resolve(), id=video_id, root=root, data=data,
                          fingerprint=fingerprint, ready=ready, drive_ready=drive_ready))
@@ -287,9 +279,6 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                         if info_path.is_file():
                             info = json.loads(info_path.read_text(encoding='utf-8'))
                             words, count = info['words'], info['parts']
-                        elif skip_completed and (drive_output / 'frames' / job['id'] / 'manifest.json').is_file():
-                            info = json.loads((drive_output / 'frames' / job['id'] / 'manifest.json').read_text(encoding='utf-8'))
-                            words, count = info['rows'], 0
                         else:
                             info = prep.read_archive_summary(drive_output / f"{job['id']}.zip", job['fingerprint'])
                             words, count = info['words'], info['parts']
