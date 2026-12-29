@@ -187,5 +187,60 @@ class DriveSyncTests(unittest.TestCase):
             self.assertTrue(lip_run.in_kaggle())
 
 
+class CropModeTests(unittest.TestCase):
+    def test_face_and_full_modes_skip_mediapipe_and_reuse_faces_npz(self):
+        import zipfile
+        import io
+        for mode, shape in (('face', (224, 224)), ('full', (120, 160))):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                clip = np.full((10, *shape), 42, dtype=np.uint8)
+                with zipfile.ZipFile(folder / 'faces.npz', 'w') as npz:
+                    buf = io.BytesIO()
+                    np.save(buf, clip)
+                    npz.writestr('word_00000.npy', buf.getvalue())
+                (folder / 'align_clean.json').write_text(json.dumps({
+                    'video': 'v.mp4',
+                    'words': [{'word': 'hello', 'start': 0.1, 'end': 0.5, 'clip': 'word_00000'}],
+                }), encoding='utf-8')
+                pipe = lip_pipeline.LipPipeline(tmp, tmp, frames_per_word=29, crop_mode=mode)
+                pipe.crop_step(folder)
+                self.assertTrue((folder / 'mouth.json').is_file())
+                self.assertFalse((folder / 'mouth.npz').exists())
+                pipe.build_table(folder)
+                table = pd.read_pickle(folder / 'data_29f.pkl')
+                self.assertEqual(len(table), 1)
+                self.assertEqual(tuple(table.iloc[0]['frames'].shape), (29, *shape))
+                self.assertEqual(int(table.iloc[0]['real_frames']), 10)
+                out = folder / 'exported'
+                fp = dict(source='v.mp4', frames=29, crop_mode=mode)
+                export_frames(table, out, 'v', fp,
+                              expected_shape=lip_pipeline._expected_frame_shape(mode))
+                saved = np.load(out / 'frames' / 'v' / 'word_000000.npy')
+                self.assertEqual(saved.shape, (29, *shape))
+
+    def test_fingerprint_distinguishes_crop_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp) / 'v.mp4'
+            v.write_bytes(b'x')
+            fp_mouth = prep.source_fingerprint(v, 4, 29, crop_mode='mouth')
+            fp_face = prep.source_fingerprint(v, 4, 29, crop_mode='face')
+            fp_full = prep.source_fingerprint(v, 4, 29, crop_mode='full')
+            self.assertNotIn('crop_mode', fp_mouth)
+            self.assertEqual(fp_face['crop_mode'], 'face')
+            self.assertEqual(fp_full['crop_mode'], 'full')
+            self.assertNotEqual(fp_face, fp_full)
+            self.assertNotEqual(fp_mouth, fp_face)
+
+    def test_export_frames_enforces_expected_shape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            table = pd.DataFrame([dict(word='hi', start=0.0, end=0.5, real_frames=5,
+                                       frames=np.zeros((5, 224, 224), dtype=np.uint8))])
+            with self.assertRaises(ValueError):
+                export_frames(table, tmp, 'v', {'k': 1}, expected_shape=(96, 96))
+            export_frames(table, tmp, 'v', {'k': 1}, expected_shape=(224, 224))
+            self.assertTrue((Path(tmp) / 'frames' / 'v' / 'word_000000.npy').is_file())
+
+
 if __name__ == '__main__':
     unittest.main()

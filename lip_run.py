@@ -32,7 +32,7 @@ def prepare_batch_audio(jobs, output, options):
                 continue
             prep.prepare_video_state(job['video'], job['root'], options['parts'], options['frames'],
                                      options['seconds'], options['overlap'], options['asr_config'],
-                                     options['video_frames_once'])
+                                     options['video_frames_once'], options.get('crop_mode', 'mouth'))
             if job['data'].exists() or not prep.alignment_needs_audio(job['root'], job['video']):
                 continue
             job['audio'] = prepare_audio(job['video'], output / 'audio', output / 'audio_metadata', job['id'])
@@ -104,8 +104,20 @@ def _clean_work(root, output, keep_work, snapshot):
                 print('Staging changed during export; keeping:', root)
 
 
+def _expected_frame_shape(crop_mode):
+    if crop_mode == 'mouth':
+        return (96, 96)
+    if crop_mode == 'face':
+        return (224, 224)
+    if crop_mode == 'full':
+        return None
+    raise ValueError('Invalid crop mode')
+
+
 def finish_video(job, api, output, options, gpu_lock, session, talknet):
     video, video_id, root, fingerprint = (job[k] for k in ('video', 'id', 'root', 'fingerprint'))
+    crop_mode = options.get('crop_mode', 'mouth')
+    expected_shape = _expected_frame_shape(crop_mode)
     archive = output / f'{video_id}.zip'
     if options['style'] == 'small':
         done = _small_done(output, video_id, fingerprint)
@@ -116,7 +128,8 @@ def finish_video(job, api, output, options, gpu_lock, session, talknet):
     if archive.exists():
         info = prep.read_archive_summary(archive, fingerprint)
         if not frame_export_exists(output, video_id, fingerprint):
-            export_frames(prep.read_archived_table(archive), output, video_id, fingerprint)
+            export_frames(prep.read_archived_table(archive), output, video_id, fingerprint,
+                          expected_shape=expected_shape)
         if options['style'] == 'small':
             prep.atomic_json(output / '.completed' / f'{video_id}.json', info)
         return info['words'], info['parts'], archive
@@ -124,17 +137,19 @@ def finish_video(job, api, output, options, gpu_lock, session, talknet):
     words, parts = prep.preprocess_video(
         api, video, root, job['data'], options['parts'], options['workers'], options['frames'],
         gpu_lock, options['seconds'], options['overlap'], session, talknet, options['asr_config'],
-        options['video_frames_once'])
+        options['video_frames_once'], crop_mode=crop_mode)
     if options['style'] == 'large':
         info = prep.archive_video(root, job['data'], archive, fingerprint, words, parts,
                                   keep_work=options['keep_work'])
         if not frame_export_exists(output, video_id, fingerprint):
-            export_frames(prep.read_archived_table(archive), output, video_id, fingerprint)
+            export_frames(prep.read_archived_table(archive), output, video_id, fingerprint,
+                          expected_shape=expected_shape)
         return info['words'], info['parts'], archive
 
     import pandas as pd
     snapshot = prep.work_snapshot(root)
-    export_frames(pd.read_pickle(job['data']), output, video_id, fingerprint)
+    export_frames(pd.read_pickle(job['data']), output, video_id, fingerprint,
+                  expected_shape=expected_shape)
     prep.atomic_json(output / '.completed' / f'{video_id}.json',
                      dict(fingerprint=fingerprint, words=words, parts=parts))
     _clean_work(root, output, options['keep_work'], snapshot)
@@ -145,18 +160,20 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
                  transcribe_chunk_seconds=0, transcribe_overlap=2, reuse_models=False,
                  asr_backend='openai', asr_batch_size=1, mfa_batch_size=4,
                  output_style='large', async_stages=False, queue_depth=2, video_frames_once=False,
-                 drive_dir=None):
+                 drive_dir=None, crop_mode='mouth'):
     if min(parts, workers, log_every, asr_batch_size, mfa_batch_size, queue_depth) < 1:
         raise ValueError('Worker, batch, queue and logging sizes must be positive')
     if asr_backend not in ('openai', 'faster-whisper') or output_style not in ('small', 'large'):
         raise ValueError('Invalid backend or output style')
+    if crop_mode not in ('mouth', 'face', 'full'):
+        raise ValueError('Invalid crop mode')
     if asr_batch_size > 1 and asr_backend != 'faster-whisper':
         raise ValueError('ASR batching requires --asr-backend faster-whisper')
     if async_stages and (in_colab() or in_kaggle()):
         raise ValueError('--async-stages is for local VS Code runs. Omit it in Colab or Kaggle.')
     options = dict(parts=parts, workers=workers, frames=pipeline.frames, seconds=transcribe_chunk_seconds,
                    overlap=transcribe_overlap, style=output_style, keep_work=keep_work,
-                   video_frames_once=video_frames_once,
+                   video_frames_once=video_frames_once, crop_mode=crop_mode,
                    asr_config=(dict(backend=asr_backend, batch_size=asr_batch_size)
                                if asr_backend != 'openai' else None))
     output = pipeline.output / 'preprocessed'
@@ -179,7 +196,8 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
         if legacy.exists() and (root / 'manifest.json').exists():
             data = legacy
         fingerprint = prep.source_fingerprint(video, parts, pipeline.frames, transcribe_chunk_seconds,
-                                              transcribe_overlap, options['asr_config'], video_frames_once)
+                                              transcribe_overlap, options['asr_config'], video_frames_once,
+                                              crop_mode=crop_mode)
         local_ready = (output / f'{video_id}.zip').exists() or (output / '.completed' / f'{video_id}.json').exists()
         drive_ready = (drive_output is not None
                        and is_video_done_in_drive(drive_output, video_id, fingerprint, output_style))
@@ -198,10 +216,10 @@ def run_pipeline(api, pipeline, parts=4, workers=4, log_every=3, combine=True, k
             import importlib.util
             import sys
             import urllib.request
-            if importlib.util.find_spec('mediapipe') is None:
+            if crop_mode == 'mouth' and importlib.util.find_spec('mediapipe') is None:
                 api.run(sys.executable, '-m', 'pip', 'install', '-q', 'mediapipe')
             api.setup_talknet()
-            if not api.model_path.exists():
+            if crop_mode == 'mouth' and not api.model_path.exists():
                 urllib.request.urlretrieve(api.MODEL_URL, api.model_path)
         if reuse_models or asr_backend != 'openai':
             cache = api.home / 'faster_whisper' if asr_backend == 'faster-whisper' else None

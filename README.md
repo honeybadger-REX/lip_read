@@ -1,6 +1,6 @@
 # lip_read
 
-Turn talking videos into a lip-reading dataset. Each word gets timestamps and a sequence of 29 mouth images (`[29, 96, 96]`, `uint8`).
+Turn talking videos into a lip-reading dataset. Each word gets timestamps and a sequence of 29 grayscale frames saved as `.npy` — choose mouth crops (`[29, 96, 96]`), speaking face crops (`[29, 224, 224]`), or full uncropped frames (`[29, H, W]`).
 
 **Version 2.3 · Experimental**
 Use Google Colab with a GPU, Kaggle Notebooks with a GPU, or Linux/WSL with an NVIDIA GPU.
@@ -11,6 +11,10 @@ Use Google Colab with a GPU, Kaggle Notebooks with a GPU, or Linux/WSL with an N
 
 - **Short words (under 29 frames):** Keeps the spoken word centered and adds **real neighboring video frames** around it (borrowing from the opposite side near video start/end). Falls back to centered padding only if the whole clip has fewer than 29 real frames.
 - **Long words (over 29 frames):** Picks **29 frames evenly** across the whole word (`linspace(0, len-1, 29)`), so the start and end aren't lost.
+- **Selectable output crop mode (`--crop-mode`):**
+  - `mouth` *(default)*: TalkNet speaking face crop (`224×224`) → MediaPipe lip crop (`96×96`) → `[29, 96, 96]` `.npy`.
+  - `face`: Keeps the TalkNet speaking face crop directly (**skips MediaPipe**) → `[29, 224, 224]` `.npy`.
+  - `full`: No face or mouth crop at all — saves full grayscale video frames for each spoken word (**skips MediaPipe**) → `[29, H, W]` `.npy`.
 - **Per-video Google Drive sync & late metadata:** Process locally, and as soon as **all steps for a video succeed**, atomically copy that video's completed frames (`.npy`) to `--drive-dir`. Per-video metadata (`index.csv`, `manifest.json`, `dataset.csv`, `progress.csv`, `.completed/<id>.json`) is written **only after** processing and Drive sync finish — never at the start or for failed/incomplete videos.
 
 ## Quick start in Google Colab
@@ -220,7 +224,7 @@ This section is written for AI agents and maintainers to quickly navigate, under
 | `tests/test_export.py` | Unit tests for `lip_export.py` | `ExportTests` |
 | `tests/test_fast_pipeline.py` | Unit tests for `lip_models.py`, `lip_run.py`, and `--video-frames-once` | `FastPipelineTests` |
 | `tests/test_preprocess.py` | Unit tests for `lip_preprocess.py`, `lip_chunks.py`, `lip_pipeline.py` helpers | `SplitTests` |
-| `tests/test_windowing_and_drive.py` | Unit tests for `expand_word_frames`, `fit_frames`, `crop_word(..., core_slice=...)`, `lip_drive.py`, and late metadata / Drive resume | `WindowingTests`, `DriveSyncTests` |
+| `tests/test_windowing_and_drive.py` | Unit tests for `expand_word_frames`, `fit_frames`, `crop_word(..., core_slice=...)`, `lip_drive.py`, late metadata / Drive resume, Kaggle checks, and `--crop-mode` | `WindowingTests`, `DriveSyncTests`, `CropModeTests` |
 
 ### 2. Import Dependency Graph
 
@@ -270,11 +274,13 @@ lip_chunks.py  (imports lip_preprocess.atomic_json; lazy-imports lip_models.Whis
          symmetrically (borrowing from the opposite side near start/end)
        - Stores core_start, core_end, core_frames in align_clean.json
        - Saves 224×224 grayscale face crops in faces.npz
-   • crop_step() → crop_word(..., core_slice=(core_start, core_end)):
+   • crop_step() → skipped (writes lightweight mouth.json) when --crop-mode is face/full;
+     in mouth mode runs crop_word(..., core_slice=(core_start, core_end)):
        - Uses landmark_cache so shared context frames are detected once
        - Checks visibility & median mouth box size on core word frames
        - Smooths mouth center with 5-frame moving average, resizes to 96×96 → mouth.npz
-   • build_table() → fit_frames(clip, target_frames):
+   • build_table() → reads mouth.npz (mouth mode) or faces.npz (face/full modes),
+     applies fit_frames(clip, target_frames):
        - len > n: np.round(np.linspace(0, len-1, n)) (keeps start & end!)
        - len < n: centered black-pad fallback (only if video lacks enough real frames)
        - len == n: as-is
@@ -324,7 +330,7 @@ When `--drive-dir` is set, `<drive-dir>/preprocessed/` contains **only** complet
 
 ### 5. Key Invariants (Do Not Break)
 
-1. **Frame contract:** `lip_export.export_frames()` enforces numeric `[T, 96, 96]` arrays, `0 <= start <= end` finite floats, and `0 < real_frames <= len(frames)`. CSV `FIELDS` are `('frame_path', 'start', 'end', 'label', 'real_frames', 'video_id')`.
+1. **Frame contract:** `lip_export.export_frames()` enforces numeric `[T, H, W]` arrays (`H, W >= 1`), `0 <= start <= end` finite floats, and `0 < real_frames <= len(frames)`. When `expected_shape` is passed (`(96, 96)` for `mouth`, `(224, 224)` for `face`, `None` for `full`), it also checks `frames.shape[1:] == expected_shape`. CSV `FIELDS` are `('frame_path', 'start', 'end', 'label', 'real_frames', 'video_id')`.
 2. **Core vs. context frames:** Visibility thresholds (`MIN_VISIBLE = 0.8`) in `talknet_step()` and `crop_word()` MUST be evaluated on the word's own frames (`core_start:core_end`), not on added context frames.
 3. **No premature Drive metadata:** Never write `index.csv`, `manifest.json`, `.completed/<id>.json`, `dataset.csv`, or Drive `progress.csv` before all `.npy` frame files for that video are copied and size-verified in Drive. Use sibling `.tmp-*` directories and `os.replace()` so Drive FUSE mounts stay atomic on the same filesystem.
 4. **Fingerprint versioning:** `lip_preprocess.source_fingerprint()` uses `format_version=2`. Bump `format_version` whenever changing frame extraction/windowing semantics so old checkpoints aren't mixed with new ones. Keep `drive_dir` **out** of the fingerprint so Drive resume is portable.
@@ -340,6 +346,7 @@ When `--drive-dir` is set, `<drive-dir>/preprocessed/` contains **only** complet
 | `input` | required | Folder containing `.mp4`/`.mkv`/`.webm`/`.mov` videos |
 | `output` | required | Local working & output folder |
 | `--drive-dir` | `None` | Destination folder for completed videos (Google Drive mount in Colab, or `/kaggle/working/...` in Kaggle); synced atomically after finishing |
+| `--crop-mode` | `mouth` | `mouth` = 96×96 lip crop (TalkNet + MediaPipe); `face` = 224×224 speaking face crop (skips MediaPipe); `full` = uncropped grayscale frames (skips MediaPipe) |
 | `--frames` | `29` | Target frames per word |
 | `--batch` | `10` | Videos per batch (legacy non-`--preprocess` mode) |
 | `--preprocess` | off | Enables timestamp-safe splitting & `lip_run.py` orchestrator |
@@ -360,6 +367,7 @@ When `--drive-dir` is set, `<drive-dir>/preprocessed/` contains **only** complet
 | Goal | File(s) to Edit |
 |---|---|
 | Change short-word expansion or frame sampling | `lip_pipeline.py` (`expand_word_frames`, `talknet_step`, `fit_frames`) + bump `format_version` in `lip_preprocess.py` |
+| Change output crop mode (`mouth` / `face` / `full`) | `lip_pipeline.py` (`CROP_MODES`, `_expected_frame_shape`, `talknet_step`, `crop_step`, `build_table`), `lip_run.py` (`_expected_frame_shape`), `lip_export.py` (`export_frames`) |
 | Change lip crop size, margin, or smoothing | `lip_pipeline.py` (`SIZE`, `SCALE`, `MIN_VISIBLE`, `lip_points`, `crop_word`) |
 | Change Whisper model or prompt options | `lip_models.py` (`WhisperSession`) |
 | Change MFA language/dictionary or chunking | `lip_pipeline.py` (`mfa_step`) |

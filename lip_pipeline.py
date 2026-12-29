@@ -17,7 +17,18 @@ model_path = home / "face_landmarker.task"
 _mfa_models_ready = False
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
              "face_landmarker/float16/1/face_landmarker.task")
-MIN_VISIBLE, SIZE, SCALE = 0.8, 96, 1.8
+MIN_VISIBLE, SIZE, FACE_SIZE, SCALE = 0.8, 96, 224, 1.8
+CROP_MODES = ("mouth", "face", "full")
+
+
+def _expected_frame_shape(crop_mode):
+    if crop_mode == "mouth":
+        return (SIZE, SIZE)
+    if crop_mode == "face":
+        return (FACE_SIZE, FACE_SIZE)
+    if crop_mode == "full":
+        return None
+    raise ValueError(f"Invalid crop_mode: {crop_mode!r}. Expected one of {CROP_MODES}")
 
 
 def run(*cmd):
@@ -208,9 +219,12 @@ def expand_word_frames(good, target_frames, min_frame, max_frame):
     return left_frames + list(good) + right_frames, len(left_frames), len(left_frames) + len(good)
 
 
-def talknet_step(folder, video, worker=None, target_frames=29):
+def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"):
     import cv2
     import numpy as np
+
+    if crop_mode not in CROP_MODES:
+        raise ValueError(f"Invalid crop_mode: {crop_mode!r}. Expected one of {CROP_MODES}")
 
     data = json.loads((folder / "align.json").read_text())
     words = data["words"] if isinstance(data, dict) else data
@@ -254,16 +268,19 @@ def talknet_step(folder, video, worker=None, target_frames=29):
                     img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
                     if img is None:
                         continue
-                    if frame in faces:
-                        box = faces[frame]
+                    if crop_mode == "full":
+                        crops.append(img)
                     else:
-                        nearest = good[0] if frame < good[0] else good[-1]
-                        box = faces[nearest]
-                    _, x, y, half = box
-                    half = int(half * 1.3)
-                    img = np.pad(img, half, constant_values=110)
-                    x0, y0 = max(0, int(x)), max(0, int(y))
-                    crops.append(cv2.resize(img[y0:y0 + 2 * half, x0:x0 + 2 * half], (224, 224)))
+                        if frame in faces:
+                            box = faces[frame]
+                        else:
+                            nearest = good[0] if frame < good[0] else good[-1]
+                            box = faces[nearest]
+                        _, x, y, half = box
+                        half = int(half * 1.3)
+                        img = np.pad(img, half, constant_values=110)
+                        x0, y0 = max(0, int(x)), max(0, int(y))
+                        crops.append(cv2.resize(img[y0:y0 + 2 * half, x0:x0 + 2 * half], (FACE_SIZE, FACE_SIZE)))
                     valid_frames.append(frame)
                 if not crops:
                     removed.append(word)
@@ -365,12 +382,16 @@ def fit_frames(clip, n):
 
 
 class LipPipeline:
-    def __init__(self, input_folder, output_folder, frames_per_word=29, batch_size=10, drive_dir=None):
+    def __init__(self, input_folder, output_folder, frames_per_word=29, batch_size=10, drive_dir=None,
+                 crop_mode="mouth"):
+        if crop_mode not in CROP_MODES:
+            raise ValueError(f"Invalid crop_mode: {crop_mode!r}. Expected one of {CROP_MODES}")
         self.input = Path(input_folder)
         self.output = Path(output_folder)
         self.frames = frames_per_word
         self.batch_size = batch_size
         self.drive_dir = Path(drive_dir) if drive_dir else None
+        self.crop_mode = crop_mode
 
     def find_videos(self, allow_duplicate_stems=False):
         if not self.input.is_dir():
@@ -382,14 +403,19 @@ class LipPipeline:
         return videos
 
     def crop_step(self, folder):
-        """Lip crops for every kept word, saved as mouth.npz."""
+        """Lip crops for every kept word (mouth mode), or skip MediaPipe for face/full modes."""
+        data = json.loads((folder / "align_clean.json").read_text())
+        if self.crop_mode != "mouth":
+            # Reuse faces.npz directly in build_table() without duplicating frames or running MediaPipe.
+            (folder / "mouth.json").write_text(
+                json.dumps({"video": data["video"], "words": data["words"], "crop_mode": self.crop_mode}, indent=2))
+            return
         import mediapipe as mp
         from mediapipe.tasks.python import BaseOptions, vision
         if not model_path.exists():
             urllib.request.urlretrieve(MODEL_URL, model_path)
         detector = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=str(model_path)), num_faces=2))
-        data = json.loads((folder / "align_clean.json").read_text())
         kept = []
         # A frame may occur in several word intervals. Detect its landmarks once.
         landmark_cache = {}
@@ -422,7 +448,8 @@ class LipPipeline:
         import torch
         data = json.loads((folder / "mouth.json").read_text())
         rows = []
-        with np.load(folder / "mouth.npz") as mouths:
+        source_npz = "mouth.npz" if self.crop_mode == "mouth" else "faces.npz"
+        with np.load(folder / source_npz) as mouths:
             for w in data["words"]:
                 clip, real = fit_frames(mouths[w["clip"]], self.frames)
                 rows.append({"video": data["video"],
@@ -444,7 +471,8 @@ class LipPipeline:
         print("Videos to do:", len(videos))
         if not videos:
             return
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mediapipe"], check=True)
+        if self.crop_mode == "mouth":
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "mediapipe"], check=True)
         setup_talknet()
 
         for i in range(0, len(videos), self.batch_size):
@@ -461,14 +489,15 @@ class LipPipeline:
                 folder = self.output / video.stem
                 try:
                     if not (folder / "align_clean.json").exists():
-                        talknet_step(folder, video, target_frames=self.frames)
+                        talknet_step(folder, video, target_frames=self.frames, crop_mode=self.crop_mode)
                     if not (folder / "mouth.json").exists():
                         self.crop_step(folder)
                     self.build_table(folder)
                     import pandas as pd
                     data_path = folder / f'data_{self.frames}f.pkl'
                     export_frames(pd.read_pickle(data_path), self.output, video.stem,
-                                  legacy_fingerprint(data_path, self.frames))
+                                  legacy_fingerprint(data_path, self.frames, self.crop_mode),
+                                  expected_shape=_expected_frame_shape(self.crop_mode))
                     # Only write dataset CSV / sync to Drive after all steps for this video succeed.
                     if self.drive_dir is not None:
                         sync_video_to_drive(self.output, self.drive_dir, video.stem)
@@ -509,6 +538,8 @@ def main():
     parser.add_argument('--video-frames-once', action='store_true',
                         help='run TalkNet once on the whole video, then assign words to timestamp parts')
     parser.add_argument('--queue-depth', type=int, default=2, help='maximum queued batches in async mode')
+    parser.add_argument('--crop-mode', choices=CROP_MODES, default='mouth',
+                        help='mouth: 96x96 lip crop (default); face: 224x224 TalkNet face crop (skips MediaPipe); full: uncropped grayscale frames')
     parser.add_argument('--drive-dir', default=None,
                         help='destination folder for completed videos (Google Drive mount in Colab, or /kaggle/working/... in Kaggle); synced after processing finishes')
     args = parser.parse_args()
@@ -527,7 +558,8 @@ def main():
     if not args.preprocess and (args.reuse_models or args.async_stages or args.video_frames_once or args.asr_backend != 'openai'
                                 or args.output_style != 'large' or args.mfa_batch_size != 4):
         parser.error('fast pipeline options require --preprocess')
-    pipeline = LipPipeline(args.input, args.output, args.frames, args.batch, drive_dir=args.drive_dir)
+    pipeline = LipPipeline(args.input, args.output, args.frames, args.batch, drive_dir=args.drive_dir,
+                           crop_mode=args.crop_mode)
     if args.preprocess:
         from lip_preprocess import run_preprocessed
         failures = run_preprocessed(sys.modules[__name__], pipeline, parts=args.parts,
@@ -538,7 +570,8 @@ def main():
                                     asr_backend=args.asr_backend, asr_batch_size=args.asr_batch_size,
                                     mfa_batch_size=args.mfa_batch_size, output_style=args.output_style,
                                     async_stages=args.async_stages, queue_depth=args.queue_depth,
-                                    video_frames_once=args.video_frames_once, drive_dir=args.drive_dir)
+                                    video_frames_once=args.video_frames_once, drive_dir=args.drive_dir,
+                                    crop_mode=args.crop_mode)
         if failures:
             raise SystemExit(1)
     else:

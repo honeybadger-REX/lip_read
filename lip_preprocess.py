@@ -34,7 +34,7 @@ def save_dataframe(path, table):
 
 
 def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcribe_overlap=2,
-                       asr_config=None, video_frames_once=False):
+                       asr_config=None, video_frames_once=False, crop_mode='mouth'):
     video = Path(video).resolve()
     stat = video.stat()
     fingerprint = dict(source=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
@@ -46,6 +46,8 @@ def source_fingerprint(video, parts, frames, transcribe_chunk_seconds=0, transcr
         fingerprint['asr_backend'] = asr_config
     if video_frames_once:
         fingerprint['video_frames_once'] = True
+    if crop_mode != 'mouth':
+        fingerprint['crop_mode'] = crop_mode
     return fingerprint
 
 
@@ -254,7 +256,7 @@ def cut_video(video, destination, start, end):
 
 
 def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
-                 talknet_worker=None, whole_source=False):
+                 talknet_worker=None, whole_source=False, crop_mode='mouth'):
     """Process one part with its own pipeline object and persistent results."""
     import pandas as pd
 
@@ -268,7 +270,8 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
         clip = video if whole_source else Path(tmp) / f'part_{part_index:03d}.mp4'
         if not whole_source:
             cut_video(video, clip, start, end)
-        pipeline = api.LipPipeline(clip.parent, state, frames_per_word=frames, batch_size=1)
+        pipeline = api.LipPipeline(clip.parent, state, frames_per_word=frames, batch_size=1,
+                                   crop_mode=crop_mode)
         folder = state / f'part_{part_index:03d}'
         folder.mkdir(parents=True, exist_ok=True)
         atomic_json(folder / 'align.json', {'video': video.name,
@@ -276,9 +279,10 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
         # Serialize GPU-heavy TalkNet runs. Other part work can run concurrently.
         with gpu_lock:
             if talknet_worker is None:
-                api.talknet_step(folder, clip, target_frames=frames)
+                api.talknet_step(folder, clip, target_frames=frames, crop_mode=crop_mode)
             else:
-                api.talknet_step(folder, clip, worker=talknet_worker, target_frames=frames)
+                api.talknet_step(folder, clip, worker=talknet_worker, target_frames=frames,
+                                 crop_mode=crop_mode)
         pipeline.crop_step(folder)
         pipeline.build_table(folder)
         table = pd.read_pickle(folder / f'data_{frames}f.pkl')
@@ -297,11 +301,11 @@ def process_part(api, video, root, part_index, part, words, frames, gpu_lock,
 
 
 def prepare_video_state(video, root, parts, frames, transcribe_chunk_seconds=0, transcribe_overlap=2,
-                        asr_config=None, video_frames_once=False):
+                        asr_config=None, video_frames_once=False, crop_mode='mouth'):
     video, root = Path(video).resolve(), Path(root)
     root.mkdir(parents=True, exist_ok=True)
     fingerprint = source_fingerprint(video, parts, frames, transcribe_chunk_seconds, transcribe_overlap,
-                                     asr_config, video_frames_once)
+                                     asr_config, video_frames_once, crop_mode)
     manifest = root / 'manifest.json'
     if manifest.exists():
         if json.loads(manifest.read_text(encoding='utf-8')) != fingerprint:
@@ -345,13 +349,13 @@ def transcribe_video(api, video, root, audio, seconds, overlap, session=None):
 
 def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
                      transcribe_chunk_seconds=0, transcribe_overlap=2, session=None, talknet_worker=None,
-                     asr_config=None, video_frames_once=False):
+                     asr_config=None, video_frames_once=False, crop_mode='mouth'):
     """Align the source, split at safe timestamps, process and merge parts."""
     import pandas as pd
 
     video, root, output = Path(video).resolve(), Path(root), Path(output)
     prepare_video_state(video, root, parts, frames, transcribe_chunk_seconds, transcribe_overlap,
-                        asr_config, video_frames_once)
+                        asr_config, video_frames_once, crop_mode)
     if output.exists():
         table = pd.read_pickle(output)
         return len(table), int(table['part'].nunique()) if len(table) else 0
@@ -375,7 +379,8 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
         return 0, 0
     if video_frames_once:
         whole = (0.0, plan[-1][1], 0, len(words))
-        path = process_part(api, video, root, 0, whole, words, frames, gpu_lock, talknet_worker, True)
+        path = process_part(api, video, root, 0, whole, words, frames, gpu_lock, talknet_worker, True,
+                            crop_mode=crop_mode)
         table = pd.read_pickle(path)
         if len(table):
             by_word = {word_id: (i, start, end) for i, (start, end, first, last) in enumerate(plan)
@@ -386,7 +391,7 @@ def preprocess_video(api, video, root, output, parts, workers, frames, gpu_lock,
     else:
         with ThreadPoolExecutor(max_workers=min(workers, len(plan))) as pool:
             futures = [pool.submit(process_part, api, video, root, i, part, words, frames, gpu_lock,
-                                   *([talknet_worker] if talknet_worker else []))
+                                   talknet_worker, False, crop_mode)
                        for i, part in enumerate(plan)]
             paths = [future.result() for future in futures]
         table = pd.concat([pd.read_pickle(path) for path in paths], ignore_index=True)

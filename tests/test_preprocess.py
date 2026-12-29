@@ -265,7 +265,7 @@ class SplitTests(unittest.TestCase):
                 source.mkdir(parents=True)
                 (source / 'align.json').write_text(json.dumps({'words': sample_words()}))
 
-            def process(api, video, state, index, part, words, frames, lock):
+            def process(api, video, state, index, part, words, frames, lock, *args, **kwargs):
                 path = state / f'{index}.pkl'
                 pd.DataFrame({'word_id': list(range(part[2], part[3]))}).to_pickle(path)
                 return path

@@ -24,9 +24,12 @@ def _signature(fingerprint):
     return hashlib.sha256(data).hexdigest()
 
 
-def legacy_fingerprint(path, frames):
+def legacy_fingerprint(path, frames, crop_mode='mouth'):
     stat = Path(path).stat()
-    return dict(mode='legacy', size=stat.st_size, mtime_ns=stat.st_mtime_ns, frames=frames)
+    fp = dict(mode='legacy', size=stat.st_size, mtime_ns=stat.st_mtime_ns, frames=frames)
+    if crop_mode != 'mouth':
+        fp['crop_mode'] = crop_mode
+    return fp
 
 
 def frame_export_exists(output, video_id, fingerprint):
@@ -51,7 +54,7 @@ def frame_export_exists(output, video_id, fingerprint):
     return True
 
 
-def export_frames(table, output, video_id, fingerprint):
+def export_frames(table, output, video_id, fingerprint, expected_shape=None):
     """Write one .npy per word. Paths in the CSV are relative to output."""
     if frame_export_exists(output, video_id, fingerprint):
         return
@@ -68,9 +71,11 @@ def export_frames(table, output, video_id, fingerprint):
                 if hasattr(frames, 'detach'):
                     frames = frames.detach().cpu().numpy()
                 frames = np.asarray(frames)
-                if (frames.ndim != 3 or frames.shape[1:] != (96, 96)
+                if (frames.ndim != 3 or frames.shape[1] < 1 or frames.shape[2] < 1
                         or not np.issubdtype(frames.dtype, np.number)):
-                    raise ValueError(f'Expected numeric [T,96,96] frames at row {i}')
+                    raise ValueError(f'Expected numeric [T,H,W] frames at row {i}')
+                if expected_shape is not None and frames.shape[1:] != tuple(expected_shape):
+                    raise ValueError(f'Expected numeric [T,{expected_shape[0]},{expected_shape[1]}] frames at row {i}')
                 start, end = float(row['start']), float(row['end'])
                 length = int(row['real_frames'])
                 if not (math.isfinite(start) and math.isfinite(end) and 0 <= start <= end

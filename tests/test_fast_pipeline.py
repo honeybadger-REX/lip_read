@@ -92,7 +92,7 @@ class FastPipelineTests(unittest.TestCase):
             (source / 'align.json').write_text(json.dumps(dict(words=words)))
             # State normally exists before the alignment is written.
             prep.atomic_json(root / 'manifest.json', prep.source_fingerprint(video, 2, 29, video_frames_once=True))
-            def process(api, video, root, index, part, words, frames, lock, worker, whole):
+            def process(api, video, root, index, part, words, frames, lock, worker, whole, crop_mode='mouth'):
                 self.assertTrue(whole)
                 path = root / 'result.pkl'
                 pd.DataFrame([dict(word_id=i, start=w['start'], end=w['end'])
