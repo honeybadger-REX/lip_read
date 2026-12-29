@@ -242,5 +242,44 @@ class CropModeTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / 'frames' / 'v' / 'word_000000.npy').is_file())
 
 
+class PerformanceOptimizationTests(unittest.TestCase):
+    def test_sample_indices_preserves_start_and_end(self):
+        idx = lip_pipeline.sample_indices(50, 29)
+        self.assertEqual(len(idx), 29)
+        self.assertEqual(int(idx[0]), 0)
+        self.assertEqual(int(idx[-1]), 49)
+        self.assertTrue(np.all(np.diff(idx) > 0))
+        self.assertEqual(lip_pipeline.sample_indices(10, 1).tolist(), [5])
+
+    def test_whisper_session_nested_use_offloads_once(self):
+        from lip_models import WhisperSession
+        model = Mock()
+        session = WhisperSession(reuse=True)
+        with patch.object(session, '_load', return_value=model) as load:
+            with session.use():
+                with session.use():
+                    session.transcribe('a.wav')
+                with session.use():
+                    session.transcribe('b.wav')
+            load.assert_called_once()
+        self.assertEqual([c.args[0] for c in model.to.call_args_list], ['cpu'])
+
+    def test_drive_csv_writer_updates_incrementally_from_local_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            local = base / 'local'
+            drive = base / 'drive'
+            for vid, word in (('v1', 'hello'), ('v2', 'world')):
+                table = pd.DataFrame([dict(word=word, start=0.0, end=0.5, real_frames=5,
+                                           frames=np.zeros((5, 96, 96), dtype=np.uint8))])
+                export_frames(table, local, vid, dict(vid=vid))
+            writer = lip_drive.DriveCsvWriter(drive)
+            writer.append_video(local, 'v1')
+            writer.append_video(local, 'v2')
+            with (drive / 'dataset.csv').open(newline='', encoding='utf-8') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([(r['video_id'], r['label']) for r in rows], [('v1', 'hello'), ('v2', 'world')])
+
+
 if __name__ == '__main__':
     unittest.main()

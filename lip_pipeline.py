@@ -1,5 +1,6 @@
 """videos -> Whisper -> MFA -> TalkNet -> lip crops -> DataFrame of tensors. Colab, T4 GPU."""
 import difflib, gc, io, json, os, pickle, re, shutil, subprocess, sys, tempfile, urllib.request, wave, zipfile
+from collections import OrderedDict
 from pathlib import Path
 import numpy as np
 from lip_audio import needs_alignment_audio, prepare_audio, remove_processed_audio
@@ -162,9 +163,14 @@ def mfa_step(folders, corpus_folder, audio_paths=None):
 
 
 def setup_talknet():
+    import importlib.util
     home.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "scenedetect<0.7",
-                    "python_speech_features", "gdown"], check=True)
+    needed = [("scenedetect", "scenedetect<0.7"),
+              ("python_speech_features", "python_speech_features"),
+              ("gdown", "gdown")]
+    missing = [pkg for mod, pkg in needed if importlib.util.find_spec(mod) is None]
+    if missing:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing], check=True)
     if not repo.exists():
         subprocess.run(["git", "clone", "-q", "--depth", "1",
                         "https://github.com/TaoRuijie/TalkNet-ASD", str(repo)], check=True)
@@ -219,6 +225,13 @@ def expand_word_frames(good, target_frames, min_frame, max_frame):
     return left_frames + list(good) + right_frames, len(left_frames), len(left_frames) + len(good)
 
 
+def sample_indices(total, n):
+    """Return n evenly spaced indices across 0..total-1, preserving start and end."""
+    if n <= 1:
+        return np.array([total // 2], dtype=int)
+    return np.round(np.linspace(0, total - 1, n)).astype(int)
+
+
 def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"):
     import cv2
     import numpy as np
@@ -231,7 +244,11 @@ def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"
     kept, removed = [], []
 
     with tempfile.TemporaryDirectory() as tmp:
-        shutil.copy(video, Path(tmp) / f"clip{video.suffix}")
+        clip_path = Path(tmp) / f"clip{video.suffix}"
+        try:
+            os.symlink(Path(video).resolve(), clip_path)
+        except (OSError, NotImplementedError):
+            shutil.copy(video, clip_path)
         if worker is None:
             subprocess.run([sys.executable, "demoTalkNet.py", "--videoName", "clip",
                             "--videoFolder", tmp], cwd=repo, check=True)
@@ -246,7 +263,22 @@ def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"
         min_frame = 0
         max_frame = (int(pyframe_files[-1].stem) - 1) if pyframe_files else -1
 
-        with zipfile.ZipFile(folder / "faces.npz", "w", zipfile.ZIP_DEFLATED) as npz:
+        # Cache recently decoded JPEGs so overlapping word windows don't re-decode frames.
+        frame_cache = OrderedDict()
+
+        def load_frame(frame_idx):
+            if frame_idx in frame_cache:
+                frame_cache.move_to_end(frame_idx)
+                return frame_cache[frame_idx]
+            frame_path = pyframes_dir / f"{frame_idx + 1:06d}.jpg"
+            img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+            if img is not None:
+                frame_cache[frame_idx] = img
+                if len(frame_cache) > 128:
+                    frame_cache.popitem(last=False)
+            return img
+
+        with zipfile.ZipFile(folder / "faces.npz", "w", zipfile.ZIP_STORED) as npz:
             for word in words:
                 start = word.get("mfa_start", word["start"])
                 end = word.get("mfa_end", word["end"])
@@ -259,13 +291,16 @@ def talknet_step(folder, video, worker=None, target_frames=29, crop_mode="mouth"
                     selected, core_start, core_end = expand_word_frames(
                         good, target_frames, min_frame, max_frame
                     )
+                elif crop_mode != "mouth" and len(good) > target_frames:
+                    # Skip decoding/resizing frames that fit_frames() would drop anyway.
+                    selected = [good[i] for i in sample_indices(len(good), target_frames)]
+                    core_start, core_end = 0, len(selected)
                 else:
                     selected, core_start, core_end = good, 0, len(good)
                 crops = []
                 valid_frames = []
                 for frame in selected:
-                    frame_path = pyframes_dir / f"{frame + 1:06d}.jpg"
-                    img = cv2.imread(str(frame_path), cv2.IMREAD_GRAYSCALE)
+                    img = load_frame(frame)
                     if img is None:
                         continue
                     if crop_mode == "full":
@@ -368,10 +403,7 @@ def fit_frames(clip, n):
     if total == 0:
         return np.zeros((n, *clip.shape[1:]), dtype=np.uint8), 0
     if total > n:
-        if n == 1:
-            indices = np.array([total // 2], dtype=int)
-        else:
-            indices = np.round(np.linspace(0, total - 1, n)).astype(int)
+        indices = sample_indices(total, n)
         return clip[indices].astype(np.uint8), n
     if total == n:
         return clip.astype(np.uint8), n
@@ -420,7 +452,7 @@ class LipPipeline:
         # A frame may occur in several word intervals. Detect its landmarks once.
         landmark_cache = {}
         with np.load(folder / "faces.npz") as faces, \
-             zipfile.ZipFile(folder / "mouth.npz", "w", zipfile.ZIP_DEFLATED) as out:
+             zipfile.ZipFile(folder / "mouth.npz", "w", zipfile.ZIP_STORED) as out:
             for word in data["words"]:
                 frames = faces[word["clip"]]
                 points = []

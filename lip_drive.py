@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from lip_export import _check_id, _signature, frame_export_exists, write_dataset_csv
+from lip_export import FIELDS, _check_id, _signature, frame_export_exists, write_dataset_csv
 
 
 def _copy_verified_file(src, dst):
@@ -147,3 +147,62 @@ def update_drive_dataset_csv(drive_output):
     if (drive_output / 'frames').is_dir():
         return write_dataset_csv(drive_output)
     return None
+
+
+class DriveCsvWriter:
+    """Incrementally update Drive dataset.csv without rescanning every Drive folder.
+
+    Avoids O(N^2) Google Drive FUSE directory reads: loads existing completed rows
+    once, then reads only the newly completed video's local index.csv and atomically
+    rewrites dataset.csv on Drive.
+    """
+    def __init__(self, drive_output):
+        self.drive_output = Path(drive_output)
+        self.csv_path = self.drive_output / 'dataset.csv'
+        self._loaded = False
+        self._rows_by_video = {}
+
+    def _load_once(self):
+        if self._loaded:
+            return
+        self._loaded = True
+        if self.csv_path.is_file():
+            with self.csv_path.open(newline='', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                if tuple(reader.fieldnames or ()) == FIELDS:
+                    for row in reader:
+                        self._rows_by_video.setdefault(row['video_id'], []).append(row)
+                    return
+        frames_root = self.drive_output / 'frames'
+        if frames_root.is_dir():
+            for index in sorted(frames_root.glob('*/index.csv')):
+                if index.parent.name.startswith('.tmp-') or not (index.parent / 'manifest.json').is_file():
+                    continue
+                with index.open(newline='', encoding='utf-8') as f:
+                    reader = csv.DictReader(f)
+                    if tuple(reader.fieldnames or ()) != FIELDS:
+                        raise ValueError(f'Unexpected CSV columns in {index}')
+                    self._rows_by_video[index.parent.name] = list(reader)
+
+    def append_video(self, local_output, video_id):
+        """Read one completed video's local index.csv and atomically update Drive dataset.csv."""
+        self._load_once()
+        local_index = Path(local_output) / 'frames' / video_id / 'index.csv'
+        with local_index.open(newline='', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            if tuple(reader.fieldnames or ()) != FIELDS:
+                raise ValueError(f'Unexpected CSV columns in {local_index}')
+            self._rows_by_video[video_id] = list(reader)
+        self.drive_output.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix='dataset-', suffix='.tmp', dir=self.drive_output)
+        try:
+            with os.fdopen(fd, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.DictWriter(f, fieldnames=FIELDS)
+                writer.writeheader()
+                for key in sorted(self._rows_by_video):
+                    writer.writerows(self._rows_by_video[key])
+            os.replace(name, self.csv_path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+        return self.csv_path
