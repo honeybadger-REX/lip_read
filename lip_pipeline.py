@@ -572,6 +572,8 @@ def main():
     parser.add_argument('--queue-depth', type=int, default=2, help='maximum queued batches in async mode')
     parser.add_argument('--crop-mode', choices=CROP_MODES, default='mouth',
                         help='mouth: 96x96 lip crop (default); face: 224x224 TalkNet face crop (skips MediaPipe); full: uncropped grayscale frames')
+    parser.add_argument('--skip-completed', action='store_true',
+                        help='skip videos that already have a complete verified export in output or --drive-dir even if speed flags or file timestamps changed')
     parser.add_argument('--drive-dir', default=None,
                         help='destination folder for completed videos (Google Drive mount in Colab, or /kaggle/working/... in Kaggle); synced after processing finishes')
     args = parser.parse_args()
@@ -603,7 +605,7 @@ def main():
                                     mfa_batch_size=args.mfa_batch_size, output_style=args.output_style,
                                     async_stages=args.async_stages, queue_depth=args.queue_depth,
                                     video_frames_once=args.video_frames_once, drive_dir=args.drive_dir,
-                                    crop_mode=args.crop_mode)
+                                    crop_mode=args.crop_mode, skip_completed=args.skip_completed)
         if failures:
             raise SystemExit(1)
     else:
