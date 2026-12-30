@@ -1,30 +1,42 @@
-# 👄 lip_read
+# lip_read
 
-Turn talking videos into a word-level lip-reading dataset. The pipeline saves one frame sequence per word plus a CSV with labels, times, and frame paths.
+Turn talking videos into a word-level lip-reading dataset. Each word gets a NumPy frame sequence and a row in a CSV with its label and timestamps.
 
-> **Version 3.0 · Experimental** — adds a ready-to-run Kaggle notebook that reads videos from Google Drive and backs up completed results to Drive. The frame extraction format stays compatible with version 2.3. This workflow has not yet been confirmed on the project owner's folders.
+> **Version 3.0 · Experimental** — adds a short Kaggle launcher for Google Drive input and Google Drive output. The frame format stays compatible with version 2.3. The Drive workflow has not yet been confirmed end to end on the project owner's folders.
 
 ## Why version 3?
 
-Version 2.3 improved extraction, output, and resume support. Version 3 adds a simpler Kaggle and Google Drive workflow:
+Version 2.3 improved extraction, output, and resume support. Version 3 adds a simpler Kaggle workflow: read videos from Drive, process them on a Kaggle GPU, back up each finished video to Drive, and restore prior Drive results when resuming. Kaggle is temporary scratch; after a successful run, the launcher removes its local video and output folders. The 29-frame data format is unchanged.
 
-- Read videos from a shared Drive folder.
-- Process on a Kaggle GPU and copy each finished video's output to Drive.
-- Restore previous output from Drive when resuming.
-- Keep the same 29-frame NumPy data and CSV columns used by version 2.3.
+## Quick start: Google Drive → Kaggle GPU → Google Drive
 
-This version number marks the new run and storage workflow, not a new lip-reading model or a guaranteed speed increase.
+1. In Kaggle, turn **Internet** on and select a **GPU**.
+2. Under **Add-ons → Secrets → Add secret**, create and attach **GDRIVE_TOKEN_JSON**. Its value must be rclone's Google OAuth token JSON, not your Kaggle password.
+3. Paste this one cell into a Kaggle notebook. Replace the two folder URLs if needed, then run it. You do not need to paste the pipeline code.
 
-## Quick start: Kaggle + Google Drive
+~~~python
+from pathlib import Path
+import subprocess
+import sys
 
-Open the [ready-to-run Kaggle notebook](notebooks/Kaggle_LipRead_GDrive_Pipeline.ipynb) and download the file. Import it into a new Kaggle notebook. **You do not need to write or paste the pipeline code.**
+repo = Path("/kaggle/working/lip_read")
+if repo.exists():
+    subprocess.run(["git", "-C", str(repo), "pull", "--ff-only"], check=True)
+else:
+    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/honeybadger-REX/lip_read.git", str(repo)], check=True)
 
-1. In Kaggle, enable **Internet** and select a **GPU**.
-2. Open **Add-ons → Secrets → Add secret**. Name it **GDRIVE_TOKEN_JSON**, enter your rclone Google Drive OAuth token JSON as the value, and attach the secret to the notebook. This is not your Kaggle username or password. Keep the token private.
-3. In the notebook's first settings cell, paste your source and destination Drive folder URLs as quoted strings. You can use the same folder for both; output will be stored in its **preprocessed/** subfolder.
-4. Click **Run All**. The notebook downloads videos to Kaggle, runs extraction, and copies finished results to Drive. Kaggle also keeps its own output when you choose **Save Version**.
+subprocess.run([
+    sys.executable, str(repo / "kaggle_drive_run.py"),
+    "--source-url", "https://drive.google.com/drive/folders/PASTE_SOURCE_FOLDER_ID?usp=sharing",
+    "--destination-url", "https://drive.google.com/drive/folders/PASTE_DESTINATION_FOLDER_ID?usp=sharing",
+    "--secret-name", "GDRIVE_TOKEN_JSON",
+    "--parts", "4", "--workers", "4", "--asr-batch-size", "4",
+], check=True)
+~~~
 
-The first run installs dependencies and downloads model weights, so it takes longer. For GPU memory errors, lower **ASR_BATCH_SIZE** in the settings cell.
+The launcher downloads videos from the source Drive folder, runs extraction on Kaggle, and copies each completed video's results into **preprocessed/** in the destination Drive folder. If both URLs point to the same folder, results go into that folder's **preprocessed/** subfolder. Kaggle files are temporary and removed after a successful run; Drive keeps the output for resume.
+
+For a quick test, use a source folder with one short video. The first run installs dependencies and downloads models. If the GPU runs out of memory, change **--asr-batch-size** from **4** to **2** or **1**.
 
 ## Output
 
@@ -39,14 +51,14 @@ preprocessed/
 └── .completed/<video_id>.json
 ~~~
 
-By default, each word's NumPy file is grayscale with shape **[29, 96, 96]**. The CSV columns are **frame_path, start, end, label, real_frames, video_id**. Keep **dataset.csv** and **frames/** together when moving the dataset.
+By default, each word array is grayscale with shape **[29, 96, 96]**. The CSV columns are **frame_path, start, end, label, real_frames, video_id**. Keep **dataset.csv** and **frames/** together when moving the dataset.
 
 ~~~python
 import numpy as np
 import pandas as pd
 from pathlib import Path
 
-root = Path("/kaggle/working/lip_read_output/preprocessed")
+root = Path("preprocessed")
 df = pd.read_csv(root / "dataset.csv")
 frames = np.load(root / df.iloc[0]["frame_path"], allow_pickle=False)
 print(df.head(), frames.shape)
@@ -63,7 +75,6 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 mkdir -p videos
-# Put videos in videos/ first
 python lip_pipeline.py videos output --preprocess --output-style small
 ~~~
 
