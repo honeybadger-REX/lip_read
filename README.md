@@ -7,7 +7,7 @@ Turn talking videos into a word-level lip-reading dataset. Each word is saved as
 ## Quick start: Google Drive → Kaggle → Google Drive
 
 1. In Kaggle, turn **Internet** on and select a **GPU**.
-2. Open **Add-ons → Secrets**. Create or select **GDRIVE_TOKEN_JSON**, then enable/attach it to **this notebook**. Its value is the rclone Google OAuth token JSON, not your Kaggle password. If you see `No user secrets exist ... GDRIVE_TOKEN_JSON`, Kaggle cannot see the secret in this notebook yet.
+2. Open **Add-ons → Secrets**. Create or select **GDRIVE_TOKEN_JSON**, then enable/attach it to **this notebook**. Set its value to the complete rclone Google OAuth token JSON object. It must include a non-empty `refresh_token`; do not enter a number, a single access token, your Kaggle password, or the JSON wrapped in extra quotes. If you see `No user secrets exist ... GDRIVE_TOKEN_JSON`, Kaggle cannot see the secret in this notebook yet.
 3. Paste this single cell into Kaggle. Replace both placeholders with plain Google Drive folder URLs (no Markdown link formatting). Source and destination can be the same folder.
 
 ```bash
