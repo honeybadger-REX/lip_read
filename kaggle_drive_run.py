@@ -57,9 +57,22 @@ def main() -> int:
     print("GPU:", torch.cuda.get_device_name(0))
 
     from kaggle_secrets import UserSecretsClient
-    token = json.loads(UserSecretsClient().get_secret(args.secret_name))
+    token_text = UserSecretsClient().get_secret(args.secret_name)
+    try:
+        token = json.loads(token_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Kaggle Secret {args.secret_name!r} must contain the full rclone Google OAuth token JSON object."
+        ) from exc
+    if not isinstance(token, dict):
+        raise ValueError(
+            f"Kaggle Secret {args.secret_name!r} is not a JSON object. Paste the complete rclone OAuth token JSON."
+        )
     if not token.get("refresh_token"):
-        raise ValueError("The Kaggle Secret must contain rclone Google OAuth token JSON.")
+        raise ValueError(
+            f"Kaggle Secret {args.secret_name!r} must contain a non-empty refresh_token. "
+            "Store the complete rclone OAuth token JSON, not a single token value."
+        )
 
     source_id = folder_id(args.source_url)
     destination_id = folder_id(args.destination_url)
