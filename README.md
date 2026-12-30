@@ -7,30 +7,18 @@ Turn talking videos into a word-level lip-reading dataset. Each word is saved as
 ## Quick start: Google Drive → Kaggle → Google Drive
 
 1. In Kaggle, turn **Internet** on and select a **GPU**.
-2. Open **Add-ons → Secrets**. Create or select **GDRIVE_TOKEN_JSON**, then enable/attach it to **this notebook**. Its value is the rclone Google OAuth token JSON, not your Kaggle password. If the run says `No user secrets exist ... GDRIVE_TOKEN_JSON`, Kaggle cannot see the secret in this notebook yet.
-3. Paste this cell into the notebook. Replace the two folder URLs with plain URL strings (do not include Markdown `[text](url)` formatting). The source folder contains videos; the destination folder receives results. They can be the same folder.
+2. Open **Add-ons → Secrets**. Create or select **GDRIVE_TOKEN_JSON**, then enable/attach it to **this notebook**. Its value is the rclone Google OAuth token JSON, not your Kaggle password. If you see `No user secrets exist ... GDRIVE_TOKEN_JSON`, Kaggle cannot see the secret in this notebook yet.
+3. Paste this single cell into Kaggle. Replace both placeholders with plain Google Drive folder URLs (no Markdown link formatting). Source and destination can be the same folder.
 
-```python
-from pathlib import Path
-import subprocess, sys
-
-repo = Path("/kaggle/working/lip_read")
-if repo.exists():
-    subprocess.run(["git", "-C", str(repo), "pull", "--ff-only"], check=True)
-else:
-    subprocess.run(["git", "clone", "--depth", "1",
-                    "https://github.com/honeybadger-REX/lip_read.git", str(repo)], check=True)
-
-subprocess.run([
-    sys.executable, str(repo / "kaggle" / "run.py"),
-    "--source-url", "https://drive.google.com/drive/folders/PASTE_SOURCE_FOLDER_ID?usp=sharing",
-    "--destination-url", "https://drive.google.com/drive/folders/PASTE_DESTINATION_FOLDER_ID?usp=sharing",
-    "--secret-name", "GDRIVE_TOKEN_JSON",
-    "--parts", "4", "--workers", "4", "--asr-batch-size", "4",
-], check=True)
+```bash
+!git clone -q https://github.com/honeybadger-REX/lip_read.git /kaggle/working/lip_read || git -C /kaggle/working/lip_read pull -q
+!python /kaggle/working/lip_read/kaggle/run.py \
+  --source-url "https://drive.google.com/drive/folders/PASTE_SOURCE_FOLDER_ID?usp=sharing" \
+  --destination-url "https://drive.google.com/drive/folders/PASTE_DESTINATION_FOLDER_ID?usp=sharing" \
+  --secret-name GDRIVE_TOKEN_JSON --parts 4 --workers 4 --asr-batch-size 4
 ```
 
-The launcher downloads source videos to temporary Kaggle storage, runs extraction, and saves completed outputs under `preprocessed/` in the destination Drive folder. If source and destination are the same folder, results go in its `preprocessed/` subfolder. After a successful run, Kaggle's local video and output copies are removed; Drive keeps the results for resuming. Start with a source folder containing one short video. If GPU memory runs out, change `--asr-batch-size` from `4` to `2` or `1`.
+The launcher downloads videos to temporary Kaggle storage, extracts the data, then saves outputs under `preprocessed/` in the destination Drive folder. After success, Kaggle's local copies are removed; Drive keeps the results for resume. Start with one short video. If GPU memory runs out, lower `--asr-batch-size` to `2` or `1`.
 
 ## Output
 
