@@ -48,6 +48,8 @@ print(df.head(), frames.shape)
 
 ## Run locally
 
+For the experimental Blood entry point, see [BLOOD.md](BLOOD.md). The existing Python pipeline remains available.
+
 Use Linux or WSL with an NVIDIA GPU. Install `git`, `ffmpeg`, `wget`, and `bzip2` first.
 
 ```bash

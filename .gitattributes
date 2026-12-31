@@ -1,0 +1,2 @@
+run_blood.sh text eol=lf
+blood/*.blood text eol=lf

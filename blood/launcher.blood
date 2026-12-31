@@ -1,0 +1,39 @@
+// Experimental Blood coordinator. Model inference remains in the Python worker.
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let input = if args.len() > 0 { args[0].clone() } else { "data/videos" }
+    let output = if args.len() > 1 { args[1].clone() } else { "output" }
+
+    let cmd = std.sys.command(".venv/bin/python")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "lip_pipeline.py")
+    std.sys.arg(mut cmd, input)
+    std.sys.arg(mut cmd, output)
+    std.sys.arg(mut cmd, "--preprocess")
+    std.sys.arg(mut cmd, "--parts")
+    std.sys.arg(mut cmd, "4")
+    std.sys.arg(mut cmd, "--workers")
+    std.sys.arg(mut cmd, "4")
+    std.sys.arg(mut cmd, "--mfa-batch-size")
+    std.sys.arg(mut cmd, "4")
+    std.sys.arg(mut cmd, "--output-style")
+    std.sys.arg(mut cmd, "small")
+    std.sys.arg(mut cmd, "--reuse-models")
+    std.sys.arg(mut cmd, "--async-stages")
+
+    let i = 2u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i = i + 1
+    }
+
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    match result.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0 { std.sys.Process.exit(code) }
+        },
+        _ => { std.sys.Process.exit(1u8) },
+    }
+}
